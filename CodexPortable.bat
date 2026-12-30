@@ -117,9 +117,13 @@ if not defined MY_PID set "MY_PID=%RANDOM%%RANDOM%%RANDOM%"
 (echo !MY_PID!)>"%RUN_LOCK%\pid"
 
 :: Kill orphaned config server from previous Ctrl+C (ports 17590-17599)
+:: Only kill python processes, never unrelated programs on these ports.
 for /L %%Q in (17590,1,17599) do (
   for /f "tokens=5" %%P in ('netstat -ano 2^>nul ^| findstr ":%%Q " ^| findstr "LISTEN"') do (
-    taskkill /pid %%P /f >nul 2>&1
+    for /f %%N in ('powershell -NoProfile -Command "(Get-Process -Id %%P -ErrorAction SilentlyContinue).ProcessName" 2^>nul') do (
+      if /i "%%N"=="python" taskkill /pid %%P /f >nul 2>&1
+      if /i "%%N"=="pythonw" taskkill /pid %%P /f >nul 2>&1
+    )
   )
 )
 

@@ -248,6 +248,7 @@ DEFAULT_CATALOG_SOURCES = [
 ]
 
 _catalog_lock = threading.Lock()
+_store_lock = threading.RLock()
 
 
 def _read_catalog_file(file_path):
@@ -261,6 +262,19 @@ def _read_catalog_file(file_path):
         return j
     except Exception:
         return None
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a, **k):
+        return None
+
+
+def _urlopen_noredirect(req, timeout=10, context=None):
+    opener = urllib.request.build_opener(
+        _NoRedirect,
+        urllib.request.HTTPSHandler(context=context) if context
+        else urllib.request.HTTPSHandler())
+    return opener.open(req, timeout=timeout)
 
 
 def _sanitize_catalog(raw):
@@ -455,6 +469,11 @@ def _import_legacy_cc_switch():
 
 
 def _save_store(store):
+    with _store_lock:
+        return _save_store_locked(store)
+
+
+def _save_store_locked(store):
     path = _store_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     _atomic_write(path, json.dumps(store, ensure_ascii=False, indent=2))
@@ -993,7 +1012,7 @@ def read_logs(max_lines=200):
             # Never surface auth.json / config.toml — they hold secrets.
             if p.name in ("auth.json", "config.toml"):
                 continue
-            if p.is_file() and p.suffix in (".log", ".jsonl", ".txt"):
+            if p.is_file() and p.suffix in (".log", ".txt"):  # not .jsonl sessions
                 try:
                     candidates.append((p.stat().st_mtime, p))
                 except OSError:
@@ -1377,10 +1396,7 @@ def test_key(base_url, api_key, model):
     last_err = "无法连接"
     for ctx in contexts:
         try:
-            kwargs = {"timeout": 15}
-            if ctx is not None:
-                kwargs["context"] = ctx
-            with urllib.request.urlopen(req, **kwargs) as resp:
+            with _urlopen_noredirect(req, timeout=15, context=ctx) as resp:
                 if 200 <= resp.status < 300:
                     body = resp.read(2000).decode("utf-8", "replace")
                     count = ""
@@ -1682,8 +1698,9 @@ class Handler(BaseHTTPRequestHandler):
                         base_url = prov.get("base_url", "")
                         api_key = prov.get("api_key", "")
                 import urllib.parse as _up
-                host = (_up.urlparse(base_url).hostname or "").lower()
-                if host.startswith("169.254.") or host == "metadata.google.internal":
+                _parsed_live = _up.urlparse(base_url)
+                host = (_parsed_live.hostname or "").lower()
+                if _parsed_live.scheme not in ("http", "https") or host.startswith("169.254.") or host == "metadata.google.internal":
                     self._json({"ok": False, "error": "URL not allowed"}, 400)
                 else:
                     self._json({"ok": True, **fetch_live_models(
@@ -1730,6 +1747,26 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
+    # Duplicate start: if an existing config center answers heartbeat,
+    # open it instead of spawning a second instance writing same data.
+    try:
+        _rt = json.loads((DATA_DIR / ".codex-portable" / "runtime.json")
+                         .read_text(encoding="utf-8"))
+        _port = int(_rt.get("config_port") or 0)
+        if _port:
+            with urllib.request.urlopen(
+                    f"http://127.0.0.1:{_port}/api/heartbeat",
+                    timeout=2) as _r:
+                if _r.status == 200:
+                    print(f"  配置中心已在运行: http://127.0.0.1:{_port}")
+                    if not os.environ.get("CODEX_BROWSER_OPENED"):
+                        try:
+                            webbrowser.open(f"http://127.0.0.1:{_port}")
+                        except Exception:
+                            pass
+                    return
+    except Exception:
+        pass
     server = None
     actual = PORT
     for p in range(PORT, PORT + 10):
@@ -1750,6 +1787,7 @@ def main():
     runtime = {"config_port": actual, "config_url": url,
                "pid": os.getpid()}  # token excluded — never read by launchers
     try:
+        (DATA_DIR / ".codex-portable").mkdir(parents=True, exist_ok=True)
         _atomic_write(DATA_DIR / ".codex-portable" / "runtime.json",
                       _json.dumps(runtime, indent=2))
     except Exception:

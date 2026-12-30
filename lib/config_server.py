@@ -1747,6 +1747,26 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
+    # Duplicate start: if an existing config center answers heartbeat,
+    # open it instead of spawning a second instance writing same data.
+    try:
+        _rt = json.loads((DATA_DIR / ".codex-portable" / "runtime.json")
+                         .read_text(encoding="utf-8"))
+        _port = int(_rt.get("config_port") or 0)
+        if _port:
+            with urllib.request.urlopen(
+                    f"http://127.0.0.1:{_port}/api/heartbeat",
+                    timeout=2) as _r:
+                if _r.status == 200:
+                    print(f"  配置中心已在运行: http://127.0.0.1:{_port}")
+                    if not os.environ.get("CODEX_BROWSER_OPENED"):
+                        try:
+                            webbrowser.open(f"http://127.0.0.1:{_port}")
+                        except Exception:
+                            pass
+                    return
+    except Exception:
+        pass
     server = None
     actual = PORT
     for p in range(PORT, PORT + 10):
@@ -1767,6 +1787,7 @@ def main():
     runtime = {"config_port": actual, "config_url": url,
                "pid": os.getpid()}  # token excluded — never read by launchers
     try:
+        (DATA_DIR / ".codex-portable").mkdir(parents=True, exist_ok=True)
         _atomic_write(DATA_DIR / ".codex-portable" / "runtime.json",
                       _json.dumps(runtime, indent=2))
     except Exception:

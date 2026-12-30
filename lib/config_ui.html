@@ -349,6 +349,10 @@ code{font-family:var(--font-mono);border:1px solid var(--border);padding:1px 6px
         <label>模型 (可选)</label>
         <select id="m-model"></select>
         <input id="m-modelcustom" placeholder="或手填模型名" style="display:none;margin-top:8px">
+        <div style="display:flex;align-items:center;gap:10px;margin-top:8px">
+          <button class="ghost" style="padding:6px 12px;font-size:11px" onclick="mLiveModels()">从供应商实时拉取模型</button>
+          <span id="m-model-source" style="font-family:var(--font-mono);font-size:11px;color:var(--fg-muted)">当前列表来源：内置模板</span>
+        </div>
         <div class="msg" id="m-msg"></div>
         <div class="btns"><button class="ghost" onclick="mTest()">测试连接</button><button onclick="mSave()">保存配置</button></div>
       </div>
@@ -356,8 +360,38 @@ code{font-family:var(--font-mono);border:1px solid var(--border);padding:1px 6px
     <div class="panel" data-panel="saved">
       <div class="section">
         <h2>已保存的供应商</h2>
-        <div class="desc">点击切换当前生效的供应商（配置保存在便携包内）。</div>
+        <div class="desc">点击切换当前生效的供应商（配置保存在便携包内）。余额为供应商接口返回值，查不到的显示「未知」；点 ↻ 手动刷新（缓存 10 分钟）。</div>
         <div class="saved-list" id="saved-list"></div>
+      </div>
+      <div class="section" style="border-top:1px solid var(--border);padding-top:20px">
+        <h2>故障自动切换</h2>
+        <div class="desc">开启后 Codex 走本地代理（127.0.0.1:17591）：按下面顺序调用供应商，遇限流/额度不足/5xx 自动切下一个，模型名自动换成该供应商的模型。真实 Key 只存在便携包内，auth.json 里是占位符。关闭即恢复直连当前供应商。</div>
+        <label style="display:flex;align-items:center;gap:8px;cursor:pointer">
+          <input type="checkbox" id="failover-enabled" onchange="saveFailover()" style="width:auto">
+          <span>启用故障自动切换代理</span>
+        </label>
+        <div class="saved-list" id="failover-list" style="margin-top:12px"></div>
+        <label style="display:flex;align-items:flex-start;gap:8px;cursor:pointer;margin-top:14px">
+          <input type="checkbox" id="masking-enabled" onchange="saveMasking()" style="width:auto;margin-top:2px">
+          <span>密钥脱敏（实验，默认关）：请求发出前在本机把疑似 API Key / 密码 / 邮箱打码，回复再还原。开启后响应改为整段返回（不再流式），且只在故障切换代理开启时生效。配公益站时可降低密钥被站方记录的风险，但不能替代「敏感内容不要发」的原则。</span>
+        </label>
+        <div class="msg" id="failover-msg"></div>
+      </div>
+      <div class="section" style="border-top:1px solid var(--border);padding-top:20px">
+        <h2>Profiles</h2>
+        <div class="desc">把「供应商 + 模型 + 推理强度」存成命名预设（如省钱 / 主力），一键切换。存在便携包 data/.codex-portable/profiles.json。</div>
+        <div class="saved-list" id="profile-list"></div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px">
+          <input id="profile-name" placeholder="预设名，如 省钱" style="flex:1;min-width:120px">
+          <select id="profile-provider" style="flex:1;min-width:140px"></select>
+          <input id="profile-model" placeholder="模型（可选）" style="flex:1;min-width:120px">
+          <select id="profile-effort">
+            <option value="">推理强度默认</option><option>minimal</option><option>low</option>
+            <option>medium</option><option>high</option><option>xhigh</option>
+          </select>
+          <button onclick="saveProfile()">保存预设</button>
+        </div>
+        <div class="msg" id="profile-msg"></div>
       </div>
     </div>
     <div class="panel" data-panel="ops">
@@ -423,7 +457,7 @@ const TAGS=[
 let STATE=null,obSel=null,mSel=null,obTag='all',mTag='all';
 
 /* ── Utils ── */
-function esc(s){const d=document.createElement('div');d.textContent=s;return d.innerHTML}
+function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;')}
 function toast(msg,kind){const t=document.getElementById('toast');t.textContent=msg;t.className='toast show '+(kind||'');setTimeout(()=>t.className='toast',2600)}
 async function api(path,method,body){const tok=(document.querySelector('meta[name="cc-token"]')||{}).content||'';const opt={method:method||'GET',headers:{'Content-Type':'application/json','X-CC-Token':tok}};if(body)opt.body=JSON.stringify(body);const r=await fetch(path,opt);return r.json()}
 
@@ -553,7 +587,7 @@ function obNext(n){
   if(n===2){
     if(!obSel){toast('请先选择供应商','err');return}
     const pl=obPayload();
-    if(!pl.api_key){toast('请填写 API Key','err');return}
+    if(!pl.api_key && !(STATE.current&&STATE.current.base_url===pl.base_url)){toast('请填写 API Key','err');return}
     if(!pl.base_url){toast('请填写 Base URL','err');return}
     /* show summary */
     document.getElementById('ob-summary').innerHTML=
@@ -597,6 +631,8 @@ function renderMain(){
   renderTagBar('m-tags',mTag,(id)=>{mTag=id;mFilter()});
   mFilter();
   renderSavedList();
+  renderFailover();
+  renderProfiles();
   /* 已配置：自动定位当前生效的供应商，让用户清楚在改哪个 Key */
   const c=STATE.current||{};
   let target=null;
@@ -637,12 +673,12 @@ function populateQuickSwitch() {
   if (!p || !p.models || p.models.length <= 1) { el.style.display = 'none'; return; }
   el.style.display = 'block';
   sel.innerHTML = p.models.map(m => {
-    const em = m.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+    const em = m.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;').replace(/"/g,'&quot;');
     return '<option value="' + em + '">' + em + '</option>';
   }).join('');
 }
 
-function quickSwitchModel() {
+async function quickSwitchModel() {
   const sel = document.getElementById('quickModel');
   if (!sel || !sel.value) return;
   // Update the visible model select
@@ -655,8 +691,7 @@ function quickSwitchModel() {
   // Also update custom input as fallback
   const modelInput = document.getElementById('m-modelcustom');
   if (modelInput) modelInput.value = sel.value;
-  mSave();
-  toast('已切换到 ' + sel.value, 'ok');
+  mSave().then(()=>toast('已切换到 ' + sel.value, 'ok'));
 }
 
 function mPick(p){
@@ -675,6 +710,27 @@ function mPayload(){
   return{name:p.name,base_url:isC?document.getElementById('m-url').value:p.base_url,api_key:document.getElementById('m-key').value,model:model};
 }
 
+async function mLiveModels(){
+  if(!mSel){toast('先选一个供应商','err');return}
+  const p=STATE.providers_catalog.find(x=>x.id===mSel);
+  const pl=mPayload();
+  const src=document.getElementById('m-model-source');
+  src.textContent='正在从供应商拉取…';
+  const r=await api('/api/models/live','POST',{base_url:pl.base_url,api_key:pl.api_key,fallback:(p&&p.models)||[]});
+  if(r.ok&&Array.isArray(r.models)&&r.models.length){
+    const sel=document.getElementById('m-model');
+    const cur=sel.value;
+    sel.innerHTML='';
+    const def=document.createElement('option');def.value='';def.textContent='（默认）';sel.appendChild(def);
+    r.models.forEach(m=>{const o=document.createElement('option');o.value=m;o.textContent=m;sel.appendChild(o)});
+    sel.style.display='block';document.getElementById('m-modelcustom').style.display='none';
+    if(r.models.includes(cur))sel.value=cur;
+    src.textContent=r.source==='live'?('当前列表来源：供应商实时返回（'+r.models.length+' 个）'):('实时拉取失败，已回退内置模板'+(r.error?'：'+r.error:''));
+  }else{
+    src.textContent='拉取失败，继续使用内置模板'+((r&&r.error)?'：'+r.error:'');
+  }
+}
+
 async function mTest(){
   if(!mSel){toast('先选一个供应商','err');return}
   const m=document.getElementById('m-msg');m.className='msg wait';m.textContent='测试中…';
@@ -685,7 +741,7 @@ async function mTest(){
 async function mSave(){
   if(!mSel){toast('先选一个供应商','err');return}
   const pl=mPayload();
-  if(!pl.api_key){toast('请填写 API Key','err');return}
+  if(!pl.api_key && !(STATE.current&&STATE.current.base_url===pl.base_url)){toast('请填写 API Key','err');return}
   if(!pl.base_url){toast('请填写 Base URL','err');return}
   const btns=document.querySelectorAll('.panel[data-panel="model"] button');
   btns.forEach(b=>b.disabled=true);
@@ -700,10 +756,121 @@ function renderSavedList(){
   const sl=document.getElementById('saved-list');sl.innerHTML='';
   (STATE.saved||[]).forEach(s=>{
     const d=document.createElement('div');d.className='saved-item';
-    d.innerHTML='<span>'+esc(s.name)+'</span>'+(s.active?'<span class="badge">当前</span>':'<button class="ghost" style="padding:5px 12px;font-size:10px" onclick="activate('+JSON.stringify(s.id)+')">切换</button>');
+    d.innerHTML='<span>'+esc(s.name)+(s.model?' <span style="color:var(--fg-muted)">'+esc(s.model)+'</span>':'')+'</span>'
+      +'<span style="display:flex;align-items:center;gap:8px">'
+      +'<span class="quota" id="quota-'+esc(s.id)+'" title="剩余额度">额度 …</span>'
+      +'<button class="ghost" style="padding:5px 8px;font-size:10px" title="刷新额度" data-id="'+esc(s.id)+'" onclick="loadQuota(this.dataset.id,true)">↻</button>'
+      +(s.active?'<span class="badge">当前</span>':'<button class="ghost" style="padding:5px 12px;font-size:10px" data-id="'+esc(s.id)+'" onclick="activate(this.dataset.id)">切换</button>')
+      +'</span>';
     sl.appendChild(d);
+    loadQuota(s.id,false);
   });
   if(!STATE.saved||!STATE.saved.length)sl.innerHTML='<div class="hint">还没有保存的供应商</div>';
+}
+
+async function loadQuota(id,refresh){
+  const el=document.getElementById('quota-'+id);
+  if(el&&refresh)el.textContent='额度 …';
+  try{
+    const r=await api('/api/quota','POST',{id:id,refresh:!!refresh});
+    if(!el)return;
+    if(r.ok&&r.quota){
+      el.textContent='额度 '+r.quota.display;
+      el.title=r.quota.known?('来源: '+r.quota.source+(r.quota.cached?'（缓存）':'')):'该供应商未提供余额接口';
+    }else{el.textContent='额度 未知'}
+  }catch(e){if(el)el.textContent='额度 未知'}
+}
+
+/* ── Failover proxy settings ── */
+function failoverOrder(){
+  const saved=(STATE.saved||[]).map(s=>s.id);
+  const order=((STATE.settings||{}).failover_order||[]).filter(id=>saved.includes(id));
+  saved.forEach(id=>{if(!order.includes(id))order.push(id)});
+  return order;
+}
+function renderFailover(){
+  const cb=document.getElementById('failover-enabled');
+  if(cb)cb.checked=!!(STATE.settings||{}).failover_enabled;
+  const mb=document.getElementById('masking-enabled');
+  if(mb)mb.checked=!!(STATE.settings||{}).masking_enabled;
+  const el=document.getElementById('failover-list');if(!el)return;
+  el.innerHTML='';
+  const order=failoverOrder();
+  order.forEach((id,i)=>{
+    const s=(STATE.saved||[]).find(x=>x.id===id);if(!s)return;
+    const d=document.createElement('div');d.className='saved-item';
+    d.innerHTML='<span>'+(i+1)+'. '+esc(s.name)+(s.model?' <span style="color:var(--fg-muted)">'+esc(s.model)+'</span>':'')+'</span>'
+      +'<span style="display:flex;gap:6px">'
+      +'<button class="ghost" style="padding:5px 10px;font-size:10px" '+(i===0?'disabled':'')+' data-id="'+esc(id)+'" onclick="moveFailover(this.dataset.id,-1)">↑</button>'
+      +'<button class="ghost" style="padding:5px 10px;font-size:10px" '+(i===order.length-1?'disabled':'')+' data-id="'+esc(id)+'" onclick="moveFailover(this.dataset.id,1)">↓</button></span>';
+    el.appendChild(d);
+  });
+  if(!order.length)el.innerHTML='<div class="hint">先保存至少一个供应商</div>';
+}
+async function saveFailover(){
+  const enabled=document.getElementById('failover-enabled').checked;
+  const r=await api('/api/settings','POST',{failover_enabled:enabled,failover_order:failoverOrder()});
+  const m=document.getElementById('failover-msg');
+  if(r.ok){STATE.settings=r.settings;m.className='msg ok';
+    m.textContent=enabled?('已启用'+(r.proxy_up?'，代理已启动':'，代理将在启动 Codex 时拉起')):'已关闭，恢复直连当前供应商';}
+  else{m.className='msg err';m.textContent='保存失败: '+(r.error||'')}
+}
+async function saveMasking(){
+  const enabled=document.getElementById('masking-enabled').checked;
+  const r=await api('/api/settings','POST',{masking_enabled:enabled});
+  const m=document.getElementById('failover-msg');
+  if(r.ok){STATE.settings=r.settings;m.className='msg ok';
+    m.textContent=enabled?'脱敏已开启（实验）：响应将整段返回':'脱敏已关闭';}
+  else{m.className='msg err';m.textContent='保存失败: '+(r.error||'')}
+}
+async function moveFailover(id,dir){
+  const order=failoverOrder();const i=order.indexOf(id);const j=i+dir;
+  if(j<0||j>=order.length)return;
+  [order[i],order[j]]=[order[j],order[i]];
+  STATE.settings=STATE.settings||{};STATE.settings.failover_order=order;
+  renderFailover();
+  const r=await api('/api/settings','POST',{failover_order:order});
+  if(r.ok)STATE.settings=r.settings;
+}
+
+/* ── Profiles ── */
+function renderProfiles(){
+  const el=document.getElementById('profile-list');if(!el)return;
+  el.innerHTML='';
+  (STATE.profiles||[]).forEach(p=>{
+    const d=document.createElement('div');d.className='saved-item';
+    const eff=(p.params&&p.params.model_reasoning_effort)?' · '+p.params.model_reasoning_effort:'';
+    d.innerHTML='<span>'+esc(p.name)+' <span style="color:var(--fg-muted)">'+esc(p.provider_name||'')+(p.model?' · '+esc(p.model):'')+esc(eff)+'</span></span>'
+      +'<span style="display:flex;gap:6px;align-items:center">'
+      +(p.active?'<span class="badge">当前</span>':'<button class="ghost" style="padding:5px 12px;font-size:10px" data-id="'+esc(p.id)+'" onclick="applyProfile(this.dataset.id)">切换</button>')
+      +'<button class="ghost" style="padding:5px 10px;font-size:10px" data-id="'+esc(p.id)+'" onclick="deleteProfile(this.dataset.id)">删除</button></span>';
+    el.appendChild(d);
+  });
+  if(!(STATE.profiles||[]).length)el.innerHTML='<div class="hint">还没有预设</div>';
+  const sel=document.getElementById('profile-provider');
+  if(sel){sel.innerHTML='';(STATE.saved||[]).forEach(s=>{
+    const o=document.createElement('option');o.value=s.id;o.textContent=s.name+(s.model?' · '+s.model:'');sel.appendChild(o);});}
+}
+async function saveProfile(){
+  const name=document.getElementById('profile-name').value.trim();
+  const provider_id=document.getElementById('profile-provider').value;
+  const model=document.getElementById('profile-model').value.trim();
+  const effort=document.getElementById('profile-effort').value;
+  const m=document.getElementById('profile-msg');
+  if(!name||!provider_id){m.className='msg err';m.textContent='填预设名并选供应商';return}
+  const r=await api('/api/profiles/save','POST',{name,provider_id,model,
+    params:effort?{model_reasoning_effort:effort}:{}});
+  if(r.ok){STATE.profiles=r.profiles;renderProfiles();m.className='msg ok';m.textContent='已保存预设 '+name;}
+  else{m.className='msg err';m.textContent='保存失败: '+(r.error||'')}
+}
+async function applyProfile(id){
+  const r=await api('/api/profiles/apply','POST',{id});
+  if(r.ok){toast('已切换预设','ok');setTimeout(load,600)}
+  else toast('切换失败: '+(r.error||''),'err');
+}
+async function deleteProfile(id){
+  const r=await api('/api/profiles/delete','POST',{id});
+  if(r.ok){STATE.profiles=r.profiles;renderProfiles();}
 }
 
 async function activate(id){try{const r=await api('/api/activate','POST',{id});if(r.ok){toast('已切换','ok');setTimeout(load,600)}else toast('切换失败: '+(r.error||''),'err')}catch(e){toast('切换失败: '+e,'err')}}

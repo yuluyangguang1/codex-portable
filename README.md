@@ -88,6 +88,17 @@ Codex CLI 通过便携包内 `data/.codex/auth.json` + `data/.codex/config.toml`
 
 保存后自动生成 `data/.codex/auth.json` 和 `data/.codex/config.toml`，供应商库存在 `data/.codex-portable/providers.json`。旧版本 `data/.cc-switch/cc-switch.db` 里的供应商会在首次运行时只读导入，之后不再使用。
 
+### 配置中心进阶功能
+
+在「供应商」页：
+
+- **额度显示** — 已保存供应商卡片显示剩余额度（调供应商余额接口，缓存 10 分钟，可手动刷新；供应商不提供余额接口时显示「未知」，不编造数字）。
+- **故障自动切换** — 开启后 Codex 走本地代理（127.0.0.1:17591，`lib/failover_proxy.py`，零依赖）：按设定顺序调用供应商，遇限流/额度不足/5xx 自动切下一个并换成该供应商的模型名，流式透传。真实 Key 只在 `providers.json`，`auth.json` 里是占位符；关闭即恢复直连。
+- **密钥脱敏（实验，默认关）** — 代理在请求发出前把疑似 API Key/密码/邮箱打码、回复还原；开启后响应整段返回（不流式）。
+- **Profiles** — 「供应商 + 模型 + 推理强度」存成命名预设（如省钱/主力）一键切换，存 `data/.codex-portable/profiles.json`。
+
+在「模型」页可**从供应商实时拉取模型列表**（`/v1/models`），拉不到回退内置模板并标注来源。写 `config.toml` 时保留你手写的注释、顺序和无关段落，写前备份、原子替换。
+
 ### 手动配置
 
 也可以直接编辑：

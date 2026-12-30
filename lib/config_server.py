@@ -300,10 +300,18 @@ def _sanitize_catalog(raw):
         if isinstance(item.get("tags"), list):
             p["tags"] = [t for t in item["tags"] if isinstance(t, str)
                          and re.match(r'^[a-z]{1,12}$', t)][:8]
-        if isinstance(item.get("base"), str):
-            p["base"] = item["base"].strip()[:500]
-        if isinstance(item.get("desc"), str):
-            p["desc"] = clean_text(item.get("desc"), 200)
+        _base = item.get("base") or item.get("base_url")
+        if isinstance(_base, str):
+            p["base"] = _base.strip()[:500]
+            p["base_url"] = p["base"]
+        _desc = item.get("desc") or item.get("note")
+        if isinstance(_desc, str):
+            p["desc"] = clean_text(_desc, 200)
+            p["note"] = p["desc"]
+        p.setdefault("note", "")
+        p.setdefault("base_url", "")
+        p["key_hint"] = clean_text(item.get("key_hint"), 80) or "粘贴 API Key"
+        p["custom"] = bool(item.get("custom") or item.get("isCustom"))
         link = item.get("link")
         if isinstance(link, str) and link.startswith("https://"):
             p["link"] = link[:300]
@@ -390,9 +398,16 @@ def _load_store():
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
             if isinstance(data, dict) and isinstance(data.get("providers"), list):
+                data["providers"] = [
+                    x for x in data["providers"]
+                    if isinstance(x, dict) and x.get("id") and x.get("name")]
                 return data
         except Exception:
-            pass
+            try:
+                path.replace(path.with_suffix(
+                    ".corrupt-%d.json" % int(time.time())))
+            except Exception:
+                pass
         return _empty_store()
     store = _import_legacy_cc_switch()
     if store["providers"]:
@@ -402,6 +417,8 @@ def _load_store():
 
 def _import_legacy_cc_switch():
     store = _empty_store()
+    if (DATA_DIR / ".codex-portable" / ".legacy-imported").exists():
+        return store
     legacy = _legacy_db_path()
     if not legacy.exists():
         return store
@@ -425,7 +442,7 @@ def _import_legacy_cc_switch():
         if not base_url or not api_key:
             continue
         store["providers"].append({
-            "id": pid or str(uuid.uuid4()), "name": name or "Custom",
+            "id": (pid if pid and all(c.isalnum() or c in "-_" for c in str(pid)) else str(uuid.uuid4())), "name": name or "Custom",
             "base_url": base_url, "api_key": api_key,
             "model": (env.get("CODEX_MODEL") or "").strip(),
             "created_at": int(time.time() * 1000),
@@ -454,7 +471,8 @@ def read_current():
 
 def list_providers():
     store = _load_store()
-    out = [{"id": p["id"], "name": p["name"],
+    out = [{"id": p["id"], "name": p["name"], "base_url": p.get("base_url", ""),
+            "model": p.get("model", ""),
             "active": p["id"] == store.get("current_id")}
            for p in store["providers"]]
     out.sort(key=lambda p: (not p["active"], p["name"]))
@@ -467,62 +485,240 @@ def save_provider(name, base_url, api_key, model):
     base_url = (base_url or "").strip().rstrip("/")
     api_key = (api_key or "").strip()
     model = (model or "").strip()
-    if not base_url or not api_key:
-        raise ValueError("base_url 和 api_key 不能为空")
-
+    if not base_url:
+        raise ValueError("base_url 不能为空")
     store = _load_store()
-    pid = str(uuid.uuid4())
-    store["providers"].append({
-        "id": pid, "name": name or "Custom", "base_url": base_url,
-        "api_key": api_key, "model": model,
-        "created_at": int(time.time() * 1000),
-    })
+    existing = next((x for x in store["providers"]
+                     if x.get("base_url") == base_url
+                     and x.get("name") == (name or "Custom")), None)
+    if not api_key:
+        if existing and existing.get("api_key"):
+            api_key = existing["api_key"]
+        else:
+            raise ValueError("api_key 不能为空")
+    if existing:
+        pid = existing["id"]
+        existing.update({"api_key": api_key, "model": model})
+    else:
+        pid = str(uuid.uuid4())
+        store["providers"].append({
+            "id": pid, "name": name or "Custom", "base_url": base_url,
+            "api_key": api_key, "model": model,
+            "created_at": int(time.time() * 1000),
+        })
     store["current_id"] = pid
     _save_store(store)
+    apply_current()
+    return pid
 
-    # Also write auth.json + config.toml for codex CLI direct consumption.
-    # Codex reads CODEX_HOME/auth.json for the key and config.toml for
-    # model/provider settings. The launcher sets CODEX_HOME=data/.codex.
+
+# ── Settings (failover proxy etc.) ──────────────────────────────────
+def _settings_path():
+    return DATA_DIR / ".codex-portable" / "settings.json"
+
+
+def load_settings():
+    try:
+        data = json.loads(_settings_path().read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return data
+    except Exception:
+        pass
+    return {}
+
+
+def save_settings(patch):
+    settings = load_settings()
+    settings.update(patch or {})
+    _settings_path().parent.mkdir(parents=True, exist_ok=True)
+    _atomic_write(_settings_path(),
+                  json.dumps(settings, ensure_ascii=False, indent=2))
+    return settings
+
+
+def _merge_config_toml(existing, name, base_url, model, extra=None):
+    """Merge managed keys into an existing config.toml, preserving the
+    user's comments, key order and unrelated sections (magpie-style).
+    Only model / model_provider / model_reasoning_effort and the
+    [model_providers.custom] block are managed."""
+    is_custom = base_url != "https://api.openai.com/v1"
+    top_updates = {}
+    if is_custom:
+        top_updates["model_provider"] = '"custom"'
+        top_updates["model"] = f'"{_toml_escape(model or "gpt-5.6-sol")}"'
+    elif model:
+        top_updates["model"] = f'"{_toml_escape(model)}"'
+    if extra and extra.get("model_reasoning_effort"):
+        top_updates["model_reasoning_effort"] = \
+            f'"{_toml_escape(extra["model_reasoning_effort"])}"'
+    custom_updates = {}
+    if is_custom:
+        custom_updates = {
+            "name": f'"{_toml_escape(name or "Custom")}"',
+            "base_url": f'"{_toml_escape(base_url)}"',
+            "wire_api": '"responses"',
+            "env_key": '"OPENAI_API_KEY"',
+        }
+    lines = (existing or "").splitlines()
+    out = []
+    section = None            # None = top level
+    seen_top = set()
+    seen_custom = set()
+    custom_header_idx = None  # index in out where custom section starts
+    skipping_custom = False   # dropping stale custom block (OpenAI direct)
+
+    def flush_missing_top():
+        for k, v in top_updates.items():
+            if k not in seen_top:
+                out.append(f"{k} = {v}")
+                seen_top.add(k)
+
+    for line in lines:
+        header = re.match(r'^\s*\[([^\]]+)\]\s*(#.*)?$', line)
+        if header:
+            if section is None:
+                flush_missing_top()
+            section = header.group(1).strip()
+            skipping_custom = (section == "model_providers.custom"
+                               and not is_custom)
+            if skipping_custom:
+                continue
+            if section == "model_providers.custom":
+                custom_header_idx = len(out)
+            out.append(line)
+            continue
+        if skipping_custom:
+            # Drop managed keys of the stale block; keep user comments
+            # by moving them out as plain comments.
+            if line.strip().startswith("#"):
+                out.append(line)
+            continue
+        key_m = re.match(r'^(\s*)([A-Za-z0-9_-]+)\s*=', line)
+        if key_m:
+            key = key_m.group(2)
+            if section is None and key in top_updates:
+                out.append(f"{key} = {top_updates[key]}")
+                seen_top.add(key)
+                continue
+            if section is None and key == "model_provider" and not is_custom:
+                continue  # stale pointer to custom provider
+            if section == "model_providers.custom" and key in custom_updates:
+                out.append(f"{key} = {custom_updates[key]}")
+                seen_custom.add(key)
+                continue
+        out.append(line)
+    if section is None:
+        flush_missing_top()
+    if is_custom:
+        missing = [k for k in custom_updates if k not in seen_custom]
+        if custom_header_idx is None:
+            if out and out[-1].strip():
+                out.append("")
+            out.append("[model_providers.custom]")
+            for k in missing:
+                out.append(f"{k} = {custom_updates[k]}")
+        elif missing:
+            # Insert missing keys right after the section header.
+            insert_at = custom_header_idx + 1
+            for k in reversed(missing):
+                out.insert(insert_at, f"{k} = {custom_updates[k]}")
+    text = "\n".join(out).strip("\n")
+    return text + "\n" if text else ""
+
+
+def _write_codex_config(name, base_url, api_key, model, extra=None):
+    """Write auth.json + config.toml for codex CLI consumption.
+    config.toml is merged (comments/order preserved), backed up and
+    replaced atomically via _atomic_write (tmp + fsync + rename)."""
     codex_dir = DATA_DIR / ".codex"
     codex_dir.mkdir(parents=True, exist_ok=True)
-    auth = {"OPENAI_API_KEY": api_key}
     _atomic_write(codex_dir / "auth.json",
-                  json.dumps(auth, ensure_ascii=False, indent=2))
-    # Always write config.toml completely (overwrite) to prevent stale
-    # provider config from a previous save lingering in the file.
-    toml_lines = []
-    
-    if base_url != "https://api.openai.com/v1":
-        # Codex v0.136+ supports wire_api = "responses" (OpenAI native)
-        # and "chat" (OpenAI-compatible, for third-party providers).
-        # Use "chat" for non-OpenAI providers that don't support /v1/responses.
-        toml_lines.append('model_provider = "custom"')
-        toml_lines.append(f'model = "{_toml_escape(model or "gpt-5.6-sol")}"')
-        toml_lines.append("")
-        toml_lines.append("[model_providers.custom]")
-        toml_lines.append(f'name = "{_toml_escape(name or "Custom")}"')
-        toml_lines.append(f'base_url = "{_toml_escape(base_url)}"')
-        # Codex v0.140+ ONLY supports wire_api = "responses"
-        # For providers that don't support Responses API natively,
-        # they need a proxy layer (like OpenCodex) to convert.
-        # All providers use wire_api = "responses" here.
-        toml_lines.append('wire_api = "responses"')
-        toml_lines.append('env_key = "OPENAI_API_KEY"')
-    elif model:
-        toml_lines.append(f'model = "{_toml_escape(model)}"')
-    # If neither custom provider nor custom model, write empty config
-    # to clear any stale config.toml from a previous provider.
-    _atomic_write(codex_dir / "config.toml", "\n".join(toml_lines) + ("\n" if toml_lines else ""))
+                  json.dumps({"OPENAI_API_KEY": api_key},
+                             ensure_ascii=False, indent=2))
+    toml_path = codex_dir / "config.toml"
+    existing = ""
+    try:
+        if toml_path.exists():
+            raw = toml_path.read_bytes()
+            try:
+                existing = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                # GBK etc.: back up original, decode losslessly-ish
+                try:
+                    toml_path.with_suffix(".toml.bak-encoding").write_bytes(raw)
+                except Exception:
+                    pass
+                existing = raw.decode("gb18030", "replace")
+    except Exception:
+        existing = ""
+    _atomic_write(toml_path,
+                  _merge_config_toml(existing, name, base_url, model, extra))
 
-    return pid
+
+def apply_current(model_override=None, extra=None):
+    """Apply the current provider to auth.json/config.toml. When the
+    failover proxy is enabled, codex points at the local proxy and
+    auth.json holds only a placeholder (real keys stay in
+    providers.json, used by the proxy)."""
+    cur = read_current()
+    if not cur:
+        return False
+    settings = load_settings()
+    order = settings.get("failover_order") or []
+    if settings.get("failover_enabled") and order:
+        try:
+            port = int(settings.get("proxy_port") or 17591)
+        except Exception:
+            port = 17591
+        _tok = ""
+        try:
+            _tok = (DATA_DIR / ".codex-portable" / "proxy-token").read_text(
+                encoding="utf-8").strip()
+        except Exception:
+            pass
+        if not _tok:
+            import secrets as _sec
+            _tok = _sec.token_urlsafe(24)
+            try:
+                _tp = DATA_DIR / ".codex-portable" / "proxy-token"
+                _tp.parent.mkdir(parents=True, exist_ok=True)
+                _tp.write_text(_tok, encoding="utf-8")
+            except Exception:
+                pass
+        _write_codex_config("Portable Failover",
+                            f"http://127.0.0.1:{port}/v1",
+                            _tok,
+                            model_override or cur.get("model", ""), extra)
+    else:
+        _write_codex_config(cur.get("name", "Custom"), cur["base_url"],
+                            cur["api_key"],
+                            model_override or cur.get("model", ""), extra)
+    return True
+
+
+def ensure_proxy():
+    """Spawn the failover proxy detached (it must outlive the config
+    center, which exits before codex starts)."""
+    settings = load_settings()
+    if not settings.get("failover_enabled"):
+        return False
+    try:
+        sys.path.insert(0, str(SCRIPT_DIR))
+        os.environ["CODEX_PORTABLE_DATA"] = str(DATA_DIR)
+        import failover_proxy
+        failover_proxy.DATA_DIR = DATA_DIR
+        return failover_proxy.ensure_running()
+    except Exception:
+        return False
 
 
 def _toml_escape(s):
     """Escape a string for a TOML double-quoted value. Without this, a
     backslash or quote in a model/provider name or base_url would produce
     invalid TOML and codex would fail to start."""
-    return (str(s).replace("\\", "\\\\").replace('"', '\\"')
-            .replace("\n", "").replace("\r", ""))
+    s = str(s).replace("\\", "\\\\").replace('"', '\\"')
+    return "".join(c if ord(c) >= 0x20 and ord(c) != 0x7f else "\\u%04x" % ord(c)
+                   for c in s)
 
 
 BACKUP_DIR = DATA_DIR / ".backups"
@@ -627,11 +823,94 @@ def activate_provider(pid):
         if prov.get("id") == pid:
             store["current_id"] = pid
             _save_store(store)
-            # Re-apply to auth.json + config.toml
-            save_provider(prov["name"], prov["base_url"],
-                          prov["api_key"], prov.get("model", ""))
+            apply_current()
             return
     raise ValueError("provider not found")
+
+
+# ═══════════════════════════════════════════════════════════════
+#  Profiles (magpie-inspired): named provider+model+params presets
+#  stored in data/.codex-portable/profiles.json
+# ═══════════════════════════════════════════════════════════════
+def _profiles_path():
+    return DATA_DIR / ".codex-portable" / "profiles.json"
+
+
+def _load_profiles():
+    try:
+        data = json.loads(_profiles_path().read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("profiles"), list):
+            return data
+    except Exception:
+        pass
+    return {"version": 1, "current_id": None, "profiles": []}
+
+
+def _save_profiles(data):
+    _profiles_path().parent.mkdir(parents=True, exist_ok=True)
+    _atomic_write(_profiles_path(),
+                  json.dumps(data, ensure_ascii=False, indent=2))
+
+
+def list_profiles():
+    data = _load_profiles()
+    store = _load_store()
+    names = {p["id"]: p["name"] for p in store["providers"]}
+    out = []
+    for prof in data["profiles"]:
+        out.append({**prof,
+                    "provider_name": names.get(prof.get("provider_id"), "(已删除)"),
+                    "active": prof.get("id") == data.get("current_id")})
+    return out
+
+
+def save_profile(name, provider_id, model="", params=None):
+    name = (name or "").strip()[:60]
+    if not name:
+        raise ValueError("profile 名称不能为空")
+    store = _load_store()
+    if not any(p["id"] == provider_id for p in store["providers"]):
+        raise ValueError("provider not found")
+    params = params if isinstance(params, dict) else {}
+    clean_params = {}
+    effort = str(params.get("model_reasoning_effort") or "").strip()
+    if effort in ("minimal", "low", "medium", "high", "xhigh"):
+        clean_params["model_reasoning_effort"] = effort
+    data = _load_profiles()
+    prof = {"id": str(uuid.uuid4()), "name": name,
+            "provider_id": provider_id, "model": (model or "").strip(),
+            "params": clean_params, "created_at": int(time.time() * 1000)}
+    data["profiles"] = [p for p in data["profiles"] if p.get("name") != name]
+    data["profiles"].append(prof)
+    _save_profiles(data)
+    return prof
+
+
+def apply_profile(profile_id):
+    data = _load_profiles()
+    prof = next((p for p in data["profiles"] if p.get("id") == profile_id), None)
+    if not prof:
+        raise ValueError("profile not found")
+    store = _load_store()
+    if not any(p["id"] == prof["provider_id"] for p in store["providers"]):
+        raise ValueError("profile 的供应商已被删除")
+    store["current_id"] = prof["provider_id"]
+    _save_store(store)
+    data["current_id"] = profile_id
+    _save_profiles(data)
+    apply_current(model_override=prof.get("model") or None,
+                  extra=prof.get("params") or {})
+    return prof
+
+
+def delete_profile(profile_id):
+    data = _load_profiles()
+    before = len(data["profiles"])
+    data["profiles"] = [p for p in data["profiles"] if p.get("id") != profile_id]
+    if data.get("current_id") == profile_id:
+        data["current_id"] = None
+    _save_profiles(data)
+    return before - len(data["profiles"])
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -840,6 +1119,22 @@ def reset_config():
         _store_path().unlink()
     except Exception:
         pass
+    # clear backups (contain plaintext keys), profiles, settings, quota
+    import shutil as _sh
+    for _d in (DATA_DIR / ".backups",):
+        _sh.rmtree(_d, ignore_errors=True)
+    for _f in ("profiles.json", "settings.json", "quota-cache.json"):
+        try:
+            (DATA_DIR / ".codex-portable" / _f).unlink()
+        except Exception:
+            pass
+    # marker so legacy cc-switch.db is not re-imported after reset
+    try:
+        _mp = DATA_DIR / ".codex-portable" / ".legacy-imported"
+        _mp.parent.mkdir(parents=True, exist_ok=True)
+        _mp.write_text("reset", encoding="utf-8")
+    except Exception:
+        pass
     codex_dir = DATA_DIR / ".codex"
     for f in ("auth.json", "config.toml"):
         try:
@@ -849,6 +1144,188 @@ def reset_config():
         except Exception:
             pass
     return removed
+
+
+# ═══════════════════════════════════════════════════════════════
+#  Quota / balance display (magpie-inspired)
+#  Only providers with a known balance endpoint report a number;
+#  everything else is honestly "未知" — never fabricated.
+# ═══════════════════════════════════════════════════════════════
+QUOTA_CACHE_TTL = 600  # seconds
+
+
+def _quota_cache_path():
+    return DATA_DIR / ".codex-portable" / "quota-cache.json"
+
+
+def _http_get_json(url, api_key, timeout=8):
+    req = urllib.request.Request(url, method="GET", headers={
+        "authorization": f"Bearer {api_key}",
+        "user-agent": "CodexPortable/ConfigCenter",
+        "accept": "application/json",
+    })
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read(262144).decode("utf-8", "replace"))
+
+
+def _quota_candidates(base_url):
+    """Known balance endpoints, most specific first."""
+    import urllib.parse
+    base = (base_url or "").strip().rstrip("/")
+    parsed = urllib.parse.urlparse(base)
+    host = (parsed.hostname or "").lower()
+    origin = f"{parsed.scheme}://{parsed.netloc}"
+    urls = []
+    if host == "openrouter.ai" or host.endswith(".openrouter.ai"):
+        urls += ["https://openrouter.ai/api/v1/auth/key",
+                 "https://openrouter.ai/api/v1/credits"]
+    if host == "api.deepseek.com":
+        urls.append("https://api.deepseek.com/user/balance")
+    if "siliconflow" in host:
+        urls.append(origin + "/v1/user/info")
+    if "moonshot" in host or "kimi.com" in host:
+        urls.append(origin + "/v1/users/me/balance")
+    # Generic OpenAI-compatible / one-api style endpoints (best effort;
+    # a 404 simply means this provider does not expose balance).
+    urls += [base + "/dashboard/billing/credit_grants",
+             base + "/user/balance",
+             origin + "/user/balance",
+             base + "/users/me/balance"]
+    seen, out = set(), []
+    for u in urls:
+        if u not in seen:
+            seen.add(u)
+            out.append(u)
+    return out
+
+
+_BALANCE_KEYS = ("limit_remaining", "total_available", "total_balance",
+                 "totalBalance", "available_balance", "balance",
+                 "remaining", "credits_remaining", "remaining_quota")
+
+
+def _extract_balance(obj, depth=0):
+    """Find a balance number in a provider response. Returns
+    (amount, currency) or None. Deliberately conservative: only keys
+    that unambiguously mean remaining balance."""
+    if depth > 4 or obj is None:
+        return None
+    if isinstance(obj, dict):
+        # DeepSeek shape: {"balance_infos": [{"currency": "CNY",
+        #   "total_balance": "110.00", ...}], "is_available": true}
+        infos = obj.get("balance_infos")
+        if isinstance(infos, list) and infos and isinstance(infos[0], dict):
+            got = _extract_balance(infos[0], depth + 1)
+            if got:
+                return got
+        currency = obj.get("currency") or obj.get("unit") or ""
+        for key in _BALANCE_KEYS:
+            if key in obj and obj[key] is not None:
+                try:
+                    return float(obj[key]), str(currency)
+                except (TypeError, ValueError):
+                    pass
+        for key in ("data", "result", "info"):
+            if key in obj:
+                got = _extract_balance(obj[key], depth + 1)
+                if got:
+                    return got
+    return None
+
+
+def fetch_quota(base_url, api_key):
+    """Query a provider balance. Returns a dict; known=False means the
+    provider exposes no usable balance endpoint (display 未知)."""
+    base_url = (base_url or "").strip().rstrip("/")
+    api_key = (api_key or "").strip()
+    result = {"known": False, "display": "未知", "amount": None,
+              "currency": "", "source": "", "checked_at": int(time.time()),
+              "error": ""}
+    if not base_url or not api_key:
+        result["error"] = "缺少 base_url 或 api_key"
+        return result
+    last_err = ""
+    for url in _quota_candidates(base_url):
+        try:
+            payload = _http_get_json(url, api_key)
+        except Exception as e:  # 404/auth/network → try next candidate
+            last_err = str(e)[:120]
+            continue
+        got = _extract_balance(payload)
+        if got is None:
+            continue
+        amount, currency = got
+        # OpenRouter reports USD; default currency by host when absent.
+        if not currency and "://openrouter.ai" in base_url:
+            currency = "USD"
+        if not currency and "deepseek" in base_url:
+            currency = "CNY"
+        result.update({"known": True, "amount": amount, "currency": currency,
+                       "source": url,
+                       "display": (f"{currency} {amount:,.2f}" if currency
+                                   else f"{amount:,.2f}")})
+        return result
+    result["error"] = last_err
+    return result
+
+
+def provider_quota(provider_id, refresh=False):
+    """Quota for a saved provider, with a 10-minute on-disk cache
+    (amounts only — never keys)."""
+    store = _load_store()
+    prov = next((p for p in store["providers"] if p.get("id") == provider_id), None)
+    if not prov:
+        raise ValueError("provider not found")
+    cache = {}
+    try:
+        cache = json.loads(_quota_cache_path().read_text(encoding="utf-8"))
+        if not isinstance(cache, dict):
+            cache = {}
+    except Exception:
+        cache = {}
+    hit = cache.get(provider_id)
+    if (not refresh and isinstance(hit, dict)
+            and time.time() - hit.get("checked_at", 0) < QUOTA_CACHE_TTL):
+        return dict(hit, cached=True)
+    result = fetch_quota(prov.get("base_url", ""), prov.get("api_key", ""))
+    cache[provider_id] = result
+    try:
+        _quota_cache_path().parent.mkdir(parents=True, exist_ok=True)
+        _atomic_write(_quota_cache_path(),
+                      json.dumps(cache, ensure_ascii=False, indent=2))
+    except Exception:
+        pass
+    return dict(result, cached=False)
+
+
+# ═══════════════════════════════════════════════════════════════
+#  Live model list (magpie-inspired): ask the provider itself
+# ═══════════════════════════════════════════════════════════════
+def fetch_live_models(base_url, api_key, fallback=None):
+    """GET {base_url}/models with the user's key. On any failure fall
+    back to the built-in template list and say so (source field)."""
+    base_url = (base_url or "").strip().rstrip("/")
+    api_key = (api_key or "").strip()
+    fallback = [str(x) for x in (fallback or []) if str(x).strip()][:1000]
+    if not base_url:
+        return {"models": fallback, "source": "template", "error": "缺少 base_url"}
+    try:
+        payload = _http_get_json(base_url + "/models", api_key, timeout=12)
+        items = payload.get("data") if isinstance(payload, dict) else None
+        models = []
+        if isinstance(items, list):
+            for item in items:
+                mid = item.get("id") if isinstance(item, dict) else item
+                if isinstance(mid, str) and mid.strip():
+                    models.append(mid.strip()[:200])
+        models = sorted(dict.fromkeys(models))[:1000]
+        if models:
+            return {"models": models, "source": "live", "error": ""}
+        return {"models": fallback, "source": "template",
+                "error": "供应商返回了空模型列表"}
+    except Exception as e:
+        return {"models": fallback, "source": "template",
+                "error": str(e)[:160]}
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -869,7 +1346,7 @@ def test_key(base_url, api_key, model):
         "authorization": f"Bearer {api_key}",
         "user-agent": "CodexPortable/ConfigCenter",
     })
-    contexts = []
+    contexts = [ssl.create_default_context()]
     try:
         import certifi  # type: ignore
         contexts.append(ssl.create_default_context(cafile=certifi.where()))
@@ -1051,21 +1528,24 @@ class Handler(BaseHTTPRequestHandler):
                 if cat:
                     clean = _sanitize_catalog(cat)
                     if clean:
+                        providers_out = [dict(p) for p in providers_out]
                         by_id = {p["id"]: p for p in providers_out}
                         for cp in clean["providers"]:
                             base = by_id.get(cp["id"])
-                            if base and cp.get("models"):
-                                base = dict(base); base["models"] = cp["models"]
-                                providers_out = [base if p is base else p for p in providers_out]
-                        for cp in clean["providers"]:
-                            if cp["id"] not in by_id:
-                                providers_out = providers_out + [cp]
+                            if base:
+                                if cp.get("models"):
+                                    base["models"] = cp["models"]
+                            else:
+                                providers_out.append(cp)
+                                by_id[cp["id"]] = cp
                 self._json({
                     "catalog_version": (cat or {}).get("version", ""),
                     "catalog_updated_at": (cat or {}).get("updatedAt", ""),
                     "providers_catalog": providers_out,
                     "current": cur,
                     "saved": list_providers(),
+                    "settings": load_settings(),
+                    "profiles": list_profiles(),
                     "has_config": cur is not None,
                 })
             elif self.path == "/api/heartbeat":
@@ -1095,7 +1575,9 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"ok": False, "error": "Unsupported Media Type"}, 415)
             return
         try:
-            n = min(int(self.headers.get("Content-Length", 0)), 65_536)
+            n = int(self.headers.get("Content-Length", 0) or 0)
+            if n < 0 or n > 2_097_152:
+                self._json({"ok": False, "error": "request too large"}, 413); return
             raw = self.rfile.read(n) if n else b"{}"
             data = json.loads(raw or b"{}")
         except Exception:
@@ -1171,6 +1653,57 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     ok, msg = test_key(_url, data.get("api_key", ""), data.get("model", ""))
                     self._json({"ok": ok, "message": msg})
+            elif self.path == "/api/profiles/save":
+                prof = save_profile(data.get("name", ""),
+                                    data.get("provider_id", ""),
+                                    data.get("model", ""),
+                                    data.get("params") or {})
+                self._json({"ok": True, "profile": prof,
+                            "profiles": list_profiles()})
+            elif self.path == "/api/profiles/apply":
+                prof = apply_profile(data.get("id", ""))
+                self._json({"ok": True, "profile": prof,
+                            "profiles": list_profiles()})
+            elif self.path == "/api/profiles/delete":
+                removed = delete_profile(data.get("id", ""))
+                self._json({"ok": True, "removed": removed,
+                            "profiles": list_profiles()})
+            elif self.path == "/api/models/live":
+                # Saved provider id → use stored key; otherwise use the
+                # base_url/api_key the user just typed (CSRF-protected,
+                # local-only panel; metadata IPs are refused).
+                base_url = data.get("base_url", "")
+                api_key = data.get("api_key", "")
+                if data.get("id"):
+                    store = _load_store()
+                    prov = next((p for p in store["providers"]
+                                 if p.get("id") == data["id"]), None)
+                    if prov:
+                        base_url = prov.get("base_url", "")
+                        api_key = prov.get("api_key", "")
+                import urllib.parse as _up
+                host = (_up.urlparse(base_url).hostname or "").lower()
+                if host.startswith("169.254.") or host == "metadata.google.internal":
+                    self._json({"ok": False, "error": "URL not allowed"}, 400)
+                else:
+                    self._json({"ok": True, **fetch_live_models(
+                        base_url, api_key, data.get("fallback") or [])})
+            elif self.path == "/api/settings":
+                patch = {}
+                if "failover_enabled" in data:
+                    patch["failover_enabled"] = bool(data["failover_enabled"])
+                if isinstance(data.get("failover_order"), list):
+                    patch["failover_order"] = [str(x) for x in data["failover_order"]][:50]
+                if "masking_enabled" in data:
+                    patch["masking_enabled"] = bool(data["masking_enabled"])
+                settings = save_settings(patch)
+                apply_current()
+                proxy_up = ensure_proxy() if settings.get("failover_enabled") else False
+                self._json({"ok": True, "settings": settings, "proxy_up": proxy_up})
+            elif self.path == "/api/quota":
+                q = provider_quota(data.get("id", ""),
+                                   refresh=bool(data.get("refresh")))
+                self._json({"ok": True, "quota": q})
             elif self.path == "/api/activate":
                 activate_provider(data.get("id", ""))
                 self._json({"ok": True})
@@ -1182,7 +1715,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"ok": True, "removed": removed})
             elif self.path == "/api/reset":
                 removed = reset_config()
-                self._json({"ok": True, "removed": removed})
+                self._json({"ok": True, "removed": removed,
+                            "new_token": SERVER_TOKEN})
             elif self.path == "/api/export":
                 self._json(export_config())
             elif self.path == "/api/shutdown":

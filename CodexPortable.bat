@@ -187,6 +187,13 @@ if exist "%AUTH_FILE%" (
     for /f "usebackq delims=" %%i in (`python3 -c "import json;f=open('%AUTH_FILE%');d=json.load(f);[print(f'{k}={v}') for k,v in d.items() if isinstance(v,str) and v]" 2^>nul`) do set "%%i"
 )
 
+REM Failover proxy (start if enabled; cleaned up in :do_cleanup)
+if defined PYTHON_CMD (
+  set "CODEX_PORTABLE_DATA=%PORTABLE_DATA%"
+  "%PYTHON_CMD%" "%LIB_DIR%\failover_proxy.py" --ensure
+  if errorlevel 1 echo [警告] 故障切换代理启动失败，Codex 可能无法连接，请在配置中心关闭故障切换或检查端口占用
+)
+
 "%BIN_DIR%\codex.exe" %*
 goto :final_cleanup
 
@@ -200,6 +207,10 @@ call :do_cleanup
 exit /b 0
 
 :do_cleanup
+if exist "%PORTABLE_DATA%\.codex-portable\proxy.pid" (
+  for /f "usebackq" %%P in ("%PORTABLE_DATA%\.codex-portable\proxy.pid") do taskkill /pid %%P /f >nul 2>&1
+  del /f /q "%PORTABLE_DATA%\.codex-portable\proxy.pid" >nul 2>&1
+)
 if exist "%RUN_LOCK%" rd /s /q "%RUN_LOCK%" >nul 2>&1
 exit /b 0
 

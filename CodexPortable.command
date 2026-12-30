@@ -307,8 +307,17 @@ PYEOF
 )
 fi
 
+# 故障切换代理（启用时拉起，退出时清理）
+if PY3=$(resolve_python3) && [ -f "$LIB_DIR/failover_proxy.py" ]; then
+    CODEX_PORTABLE_DATA="$PORTABLE_DATA" "$PY3" "$LIB_DIR/failover_proxy.py" --ensure || echo "[警告] 故障切换代理启动失败，Codex 可能无法连接，请在配置中心关闭故障切换或检查端口占用" >&2
+fi
+
 "$BIN_DIR/codex" "$@"
 CODEX_EXIT=$?
+if [ -f "$PORTABLE_DATA/.codex-portable/proxy.pid" ]; then
+    kill "$(cat "$PORTABLE_DATA/.codex-portable/proxy.pid" 2>/dev/null)" 2>/dev/null
+    rm -f "$PORTABLE_DATA/.codex-portable/proxy.pid"
+fi
 
 # 提前清理 symlink + run lock（不依赖 trap 在 read 之后才跑）。
 # 即便用户在 read 等待时拔 U 盘，主目录也已干净。

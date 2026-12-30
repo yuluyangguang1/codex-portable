@@ -241,7 +241,10 @@ class ProxyHandler(BaseHTTPRequestHandler):
             except Exception:
                 mask_map = {}
         last_status, last_body, last_ctype = 502, b"", "application/json"
+        _deadline = time.time() + 900
         for prov in providers:
+            if time.time() > _deadline:
+                break
             payload = body
             # Rewrite model to this provider's configured model so a
             # failover target with different model names still works.
@@ -258,12 +261,14 @@ class ProxyHandler(BaseHTTPRequestHandler):
                            "Content-Type", "application/json"),
                        "accept": self.headers.get("Accept", "*/*"),
                        "user-agent": "CodexPortable/FailoverProxy"}
+            if self.headers.get("Idempotency-Key"):
+                headers["idempotency-key"] = self.headers["Idempotency-Key"]
             req = urllib.request.Request(
                 _upstream_url(prov["base_url"], path),
                 data=payload if self.command == "POST" else None,
                 method=self.command, headers=headers)
             try:
-                resp = urllib.request.urlopen(req, timeout=600)
+                resp = urllib.request.urlopen(req, timeout=300)
             except urllib.error.HTTPError as e:
                 last_status = e.code
                 try:

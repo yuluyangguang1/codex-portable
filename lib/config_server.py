@@ -263,6 +263,19 @@ def _read_catalog_file(file_path):
         return None
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a, **k):
+        return None
+
+
+def _urlopen_noredirect(req, timeout=10, context=None):
+    opener = urllib.request.build_opener(
+        _NoRedirect,
+        urllib.request.HTTPSHandler(context=context) if context
+        else urllib.request.HTTPSHandler())
+    return opener.open(req, timeout=timeout)
+
+
 def _sanitize_catalog(raw):
     """Normalize + sanitize an untrusted catalog. Returns clean
     {version, updatedAt, providers} or None if too malformed.
@@ -993,7 +1006,7 @@ def read_logs(max_lines=200):
             # Never surface auth.json / config.toml — they hold secrets.
             if p.name in ("auth.json", "config.toml"):
                 continue
-            if p.is_file() and p.suffix in (".log", ".jsonl", ".txt"):
+            if p.is_file() and p.suffix in (".log", ".txt"):  # not .jsonl sessions
                 try:
                     candidates.append((p.stat().st_mtime, p))
                 except OSError:
@@ -1377,10 +1390,7 @@ def test_key(base_url, api_key, model):
     last_err = "无法连接"
     for ctx in contexts:
         try:
-            kwargs = {"timeout": 15}
-            if ctx is not None:
-                kwargs["context"] = ctx
-            with urllib.request.urlopen(req, **kwargs) as resp:
+            with _urlopen_noredirect(req, timeout=15, context=ctx) as resp:
                 if 200 <= resp.status < 300:
                     body = resp.read(2000).decode("utf-8", "replace")
                     count = ""

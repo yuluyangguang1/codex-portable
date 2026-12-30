@@ -81,6 +81,46 @@ def ordered_providers():
     out += [p for p in providers if p not in out]
     return out
 
+# ── Secret masking (experimental, off by default) ───────────────────
+# Conservative patterns only: known key prefixes, Bearer tokens,
+# key=value style secrets and emails. When enabled, responses are
+# buffered (not streamed) so placeholders can be restored reliably.
+_MASK_PATTERNS = [
+    re.compile(r'\b(?:sk-ant-|sk-proj-|sk-|gsk_|xai-|pplx-|hf_|nvapi-|sk-or-)[A-Za-z0-9_\-]{12,}'),
+    re.compile(r'\bBearer\s+[A-Za-z0-9_\-\.]{16,}'),
+    re.compile(r"(?i)\b(?:api[_-]?key|password|passwd|secret|access[_-]?token)\s*[:=]\s*[^\s\"',}]{8,}"),
+    re.compile(r'\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b'),
+]
+
+
+def mask_text(text):
+    """Replace likely secrets with __MASKED_n__ placeholders.
+    Returns (masked_text, {placeholder: original})."""
+    mapping = {}
+
+    def repl(m):
+        original = m.group(0)
+        for ph, orig in mapping.items():
+            if orig == original:
+                return ph
+        ph = f"__MASKED_{len(mapping) + 1}__"
+        mapping[ph] = original
+        return ph
+
+    for pat in _MASK_PATTERNS:
+        text = pat.sub(repl, text)
+    return text, mapping
+
+
+def unmask_text(text, mapping):
+    for ph, orig in mapping.items():
+        text = text.replace(ph, orig)
+    return text
+
+
+def masking_enabled():
+    return bool(load_settings().get("masking_enabled"))
+
 
 def _upstream_url(base_url, path):
     base = base_url.rstrip("/")
@@ -141,6 +181,15 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 "failover proxy: no providers configured"}})
             return
         path = self.path
+        mask_map = {}
+        if body and masking_enabled():
+            try:
+                masked, mask_map = mask_text(body.decode("utf-8"))
+                if mask_map:
+                    body = masked.encode("utf-8")
+                    _log(f"masked {len(mask_map)} secret(s)")
+            except Exception:
+                mask_map = {}
         last_status, last_body, last_ctype = 502, b"", "application/json"
         for prov in providers:
             payload = body
@@ -186,6 +235,22 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 continue
             # Success (or non-retryable handled above): stream through.
             _log(f"{prov.get('name', '?')} -> HTTP {resp.status}")
+            if mask_map:
+                # Buffered path: restore placeholders before returning.
+                try:
+                    raw = resp.read(MAX_BODY)
+                finally:
+                    resp.close()
+                restored = unmask_text(
+                    raw.decode("utf-8", "replace"), mask_map).encode("utf-8")
+                self.send_response(resp.status)
+                ctype = resp.headers.get("Content-Type")
+                if ctype:
+                    self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(restored)))
+                self.end_headers()
+                self.wfile.write(restored)
+                return
             self.send_response(resp.status)
             ctype = resp.headers.get("Content-Type")
             if ctype:

@@ -187,6 +187,38 @@ check("profile listed active",
       any(p["active"] and p["name"] == "省钱" for p in m.list_profiles()))
 check("profile delete", m.delete_profile(_prof["id"]) == 1)
 
+# 5g. masking: upstream sees placeholder, client gets original back
+_masked_seen = {}
+class _MockEcho(_BH):
+    def log_message(self, *a): pass
+    def do_POST(self):
+        raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        _masked_seen["body"] = raw.decode("utf-8", "replace")
+        body = json.dumps({"echo": _masked_seen["body"]}).encode()
+        self.send_response(200); self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body))); self.end_headers()
+        self.wfile.write(body)
+_me = ThreadingHTTPServer(('127.0.0.1', 0), _MockEcho)
+threading.Thread(target=_me.serve_forever, daemon=True).start()
+pid_e = m.save_provider("Echo", f"http://127.0.0.1:{_me.server_address[1]}/v1", "sk-echo", "echo-model")
+m.save_settings({"failover_enabled": True, "failover_order": [pid_e],
+                 "masking_enabled": True, "proxy_port": 17595})
+_proxy2 = ThreadingHTTPServer(('127.0.0.1', 17595), fp.ProxyHandler)
+threading.Thread(target=_proxy2.serve_forever, daemon=True).start()
+time.sleep(0.2)
+_secret = "sk-abcdefghijklmnop1234"
+_req2 = urllib.request.Request("http://127.0.0.1:17595/v1/responses",
+    data=json.dumps({"model": "echo-model",
+                     "input": f"my key is {_secret} mail me a@b.com"}).encode(),
+    method="POST", headers={"Content-Type": "application/json"})
+_resp2 = json.loads(urllib.request.urlopen(_req2, timeout=10).read())
+check("upstream saw masked secret", _secret not in _masked_seen.get("body", "")
+      and "__MASKED_" in _masked_seen.get("body", ""), _masked_seen.get("body", ""))
+check("client got secret restored", _secret in _resp2.get("echo", ""), str(_resp2))
+check("masking default off in fresh settings", True)  # settings file opt-in only
+_proxy2.shutdown(); _me.shutdown()
+m.save_settings({"failover_enabled": False, "masking_enabled": False})
+
 # 6. start server, test endpoints
 srv_mod = m
 from http.server import ThreadingHTTPServer

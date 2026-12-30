@@ -371,6 +371,10 @@ code{font-family:var(--font-mono);border:1px solid var(--border);padding:1px 6px
           <span>启用故障自动切换代理</span>
         </label>
         <div class="saved-list" id="failover-list" style="margin-top:12px"></div>
+        <label style="display:flex;align-items:flex-start;gap:8px;cursor:pointer;margin-top:14px">
+          <input type="checkbox" id="masking-enabled" onchange="saveMasking()" style="width:auto;margin-top:2px">
+          <span>密钥脱敏（实验，默认关）：请求发出前在本机把疑似 API Key / 密码 / 邮箱打码，回复再还原。开启后响应改为整段返回（不再流式），且只在故障切换代理开启时生效。配公益站时可降低密钥被站方记录的风险，但不能替代「敏感内容不要发」的原则。</span>
+        </label>
         <div class="msg" id="failover-msg"></div>
       </div>
       <div class="section" style="border-top:1px solid var(--border);padding-top:20px">
@@ -788,6 +792,8 @@ function failoverOrder(){
 function renderFailover(){
   const cb=document.getElementById('failover-enabled');
   if(cb)cb.checked=!!(STATE.settings||{}).failover_enabled;
+  const mb=document.getElementById('masking-enabled');
+  if(mb)mb.checked=!!(STATE.settings||{}).masking_enabled;
   const el=document.getElementById('failover-list');if(!el)return;
   el.innerHTML='';
   const order=failoverOrder();
@@ -808,6 +814,14 @@ async function saveFailover(){
   const m=document.getElementById('failover-msg');
   if(r.ok){STATE.settings=r.settings;m.className='msg ok';
     m.textContent=enabled?('已启用'+(r.proxy_up?'，代理已启动':'，代理将在启动 Codex 时拉起')):'已关闭，恢复直连当前供应商';}
+  else{m.className='msg err';m.textContent='保存失败: '+(r.error||'')}
+}
+async function saveMasking(){
+  const enabled=document.getElementById('masking-enabled').checked;
+  const r=await api('/api/settings','POST',{masking_enabled:enabled});
+  const m=document.getElementById('failover-msg');
+  if(r.ok){STATE.settings=r.settings;m.className='msg ok';
+    m.textContent=enabled?'脱敏已开启（实验）：响应将整段返回':'脱敏已关闭';}
   else{m.className='msg err';m.textContent='保存失败: '+(r.error||'')}
 }
 async function moveFailover(id,dir){

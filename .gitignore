@@ -9,6 +9,8 @@ bin/*
 # Session data
 data/.codex/
 data/.cc-switch/
+data/.codex-portable/
+data/.backups/
 data/**/*.jsonl
 data/**/*.jsonl.gz
 

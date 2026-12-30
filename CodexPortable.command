@@ -1,6 +1,6 @@
 #!/bin/bash
 # ═══════════════════════════════════════════
-# Codex CLI Portable + CC Switch · macOS
+# Codex CLI Portable · macOS
 # ═══════════════════════════════════════════
 
 set -u
@@ -140,15 +140,12 @@ echo $$ > "$RUN_LOCK/pid"
 # 便携目录设置
 # ═══════════════════════════════════════════
 PORTABLE_DATA="$SCRIPT_DIR/data"
-PORTABLE_CCS="$PORTABLE_DATA/.cc-switch"
 PORTABLE_CODEX="$PORTABLE_DATA/.codex"
-SYS_CCS="$HOME/.cc-switch"
-SYS_CODEX="$HOME/.codex"
 LIB_DIR="$SCRIPT_DIR/lib"
 LOCK_FILE="$PORTABLE_DATA/.lock"
-LOCK_FILE2="$PORTABLE_CCS/.bind"
+LOCK_FILE2="$PORTABLE_DATA/.cc-switch/.bind"  # legacy second lock (read-only check)
 
-mkdir -p "$PORTABLE_CCS" "$PORTABLE_CODEX"
+mkdir -p "$PORTABLE_CODEX"
 
 # ═══════════════════════════════════════════
 # 设备绑定校验（双 lock）
@@ -191,53 +188,11 @@ if [ "$LOCK_PRESENT" = "1" ] && [ -f "$LIB_DIR/binding.sh" ]; then
     fi
 fi
 
-# 创建符号链接：~/.cc-switch → 便携包/data/.cc-switch
-# 单路径处理迁移 + 链接（之前 migrate_dir 与 ensure_symlink 重复迁移，
-# 且 ensure_symlink 对真目录直接 rm -rf，cp 失败时会永久丢用户数据）。
-ensure_symlink() {
-    local link="$1" target="$2"
-    if [ -L "$link" ]; then
-        local current="$(readlink "$link")"
-        [ "$current" = "$target" ] && return 0
-        rm "$link" 2>/dev/null
-    elif [ -d "$link" ]; then
-        # 真目录 — 用户有预装的系统版本。绝不 rm -rf 用户数据。
-        if [ -n "$(ls -A "$link" 2>/dev/null)" ]; then
-            if [ -z "$(ls -A "$target" 2>/dev/null)" ]; then
-                echo "  [migrate] $link → $target"
-                # cp 失败时绝不删源数据（磁盘满/权限/锁 → 永久丢失）。
-                local cp_err
-                cp_err=$(mktemp -t codex-cp.XXXXXX 2>/dev/null) || cp_err="/tmp/codex-cp.$$"
-                if cp -a "$link/." "$target/" 2>"$cp_err"; then
-                    rm -f "$cp_err"
-                else
-                    echo "  [ERROR] 迁移失败，保留系统目录不删除：$link"
-                    [ -s "$cp_err" ] && sed 's/^/    /' "$cp_err" >&2
-                    rm -f "$cp_err"
-                    return 1
-                fi
-            else
-                # 便携包已有数据 → 备份系统目录而不是删除
-                echo "  [warn] 便携包已有数据，备份系统目录: $link"
-                local backup="${link}.before-portable.$(date +%Y%m%d-%H%M%S)"
-                mv "$link" "$backup" 2>/dev/null && echo "  [info] 系统数据已备份到: $backup"
-                ln -s "$target" "$link" 2>/dev/null
-                return 0
-            fi
-        fi
-        # 源目录空 或 cp 已成功 → 删除腾位置
-        rm -rf "$link" 2>/dev/null
-    fi
-    ln -s "$target" "$link" 2>/dev/null
-}
-ensure_symlink "$SYS_CCS" "$PORTABLE_CCS"
-ensure_symlink "$SYS_CODEX" "$PORTABLE_CODEX"
+# 不碰宿主目录：不建链接、不迁移、不备份 ~/.codex（issue #1 根因已移除）
 
 # 退出清理
 cleanup() {
     # 配置中心已在前台运行并自行退出，无需 kill
-    [ -L "$SYS_CCS" ] && rm "$SYS_CCS" 2>/dev/null
-    [ -L "$SYS_CODEX" ] && rm "$SYS_CODEX" 2>/dev/null
     [ -d "$RUN_LOCK" ] && rm -rf "$RUN_LOCK"
 }
 trap cleanup EXIT INT TERM
@@ -321,7 +276,6 @@ if [ -f "$LIB_DIR/binding.sh" ]; then
         bash "$LIB_DIR/binding.sh" create "$SCRIPT_DIR" "$LOCK_FILE" 2>/dev/null
         [ -f "$LOCK_FILE" ] && echo "  [ok] 已绑定到当前设备。解绑：./CodexPortable.command --unlock"
     fi
-    [ ! -f "$LOCK_FILE2" ] && bash "$LIB_DIR/binding.sh" create "$SCRIPT_DIR" "$LOCK_FILE2" 2>/dev/null
 fi
 
 # ═══════════════════════════════════════════
@@ -358,8 +312,6 @@ CODEX_EXIT=$?
 
 # 提前清理 symlink + run lock（不依赖 trap 在 read 之后才跑）。
 # 即便用户在 read 等待时拔 U 盘，主目录也已干净。
-[ -L "$SYS_CCS" ] && rm "$SYS_CCS" 2>/dev/null
-[ -L "$SYS_CODEX" ] && rm "$SYS_CODEX" 2>/dev/null
 [ -d "$RUN_LOCK" ] && rm -rf "$RUN_LOCK"
 
 if [ $CODEX_EXIT -ne 0 ]; then

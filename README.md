@@ -9,9 +9,9 @@ Pack [OpenAI Codex CLI](https://github.com/openai/codex) into a portable edition
 ## 特性
 
 - **零安装** — 不需要 Node.js、Rust 或任何运行时（Codex CLI 是 Rust 编译的单二进制）
-- **零痕迹** — 拔走 U 盘后电脑上不留任何数据
+- **零痕迹** — 不读写宿主 `~/.codex` 等系统目录，拔走 U 盘后电脑上不留任何数据
 - **跨平台** — macOS (Apple Silicon + Intel) / Linux x64 / Windows x64
-- **CC Switch 集成** — GUI 配置第三方 OpenAI 兼容 API（中转站、one-api、Azure、DeepSeek 等）
+- **网页配置中心** — 本地网页（127.0.0.1:17590）配置第三方 OpenAI 兼容 API（中转站、one-api、Azure、DeepSeek 等）
 - **设备绑定** — 防复制保护，便携包只能在原始 U 盘上运行
 - **数据随身** — 对话历史、配置全部存在便携包内
 - **`CODEX_HOME` 隔离** — 启动时显式指向便携目录，与系统 `~/.codex` 隔离
@@ -30,7 +30,7 @@ Pack [OpenAI Codex CLI](https://github.com/openai/codex) into a portable edition
 | Windows | 双击 `CodexPortable.bat` |
 | Linux | 运行 `./CodexPortable.sh` |
 
-启动后 CC Switch GUI 自动打开 → 在 Codex 标签添加供应商 → 保存 → Codex CLI 启动。
+启动后网页配置中心自动打开 → 选供应商、填 Key、保存 → 点击「启动 Codex CLI」。
 
 ### macOS 首次运行
 
@@ -54,13 +54,19 @@ codex-portable/
     linux-x64/codex
     windows-x64/codex.exe
   data/                    用户数据（gitignore）
-    .cc-switch/            配置库（SQLite，配置中心使用）
+    .codex-portable/       配置中心供应商库（providers.json）
     .codex/                Codex CLI 配置和历史（auth.json + config.toml）
     .lock                  设备绑定锁
   lib/
+    config_server.py       网页配置中心（127.0.0.1:17590）
+    config_ui.html         配置中心页面
+    adapters/              协议适配
     binding.sh             设备绑定（macOS/Linux）
     binding.ps1            设备绑定（Windows）
     check-config.ps1       配置检查（Windows）
+  models-catalog.json      供应商/模型目录
+  installers/              各平台安装器外壳
+  docs/                    设计文档
   .github/workflows/
     build.yml              CI 构建 + 发布
 ```
@@ -69,22 +75,22 @@ codex-portable/
 
 ## API 配置
 
-Codex CLI 通过 `~/.codex/auth.json` + `~/.codex/config.toml` 两个文件管理配置。CC Switch 自动写入这两个文件。
+Codex CLI 通过便携包内 `data/.codex/auth.json` + `data/.codex/config.toml` 管理配置（启动器以 `CODEX_HOME` 指向该目录），网页配置中心自动写入这两个文件，不碰宿主系统目录。
 
-### 通过 CC Switch（推荐）
+### 通过网页配置中心（推荐）
 
-启动后 CC Switch GUI 打开，切换到 **Codex** 标签：
+启动后配置中心在浏览器打开（http://127.0.0.1:17590）：
 
 - **OpenAI 官方** — 直接填 API Key
 - **第三方中转站** — 填 base_url + API Key
 - **DeepSeek / Kimi / GLM** — 选择对应模板
 - **Azure OpenAI** — 填 endpoint + key + deployment 名
 
-CC Switch 会自动生成 `auth.json` 和 `config.toml`。
+保存后自动生成 `data/.codex/auth.json` 和 `data/.codex/config.toml`，供应商库存在 `data/.codex-portable/providers.json`。旧版本 `data/.cc-switch/cc-switch.db` 里的供应商会在首次运行时只读导入，之后不再使用。
 
 ### 手动配置
 
-如果不用 CC Switch，可直接编辑：
+也可以直接编辑：
 
 `data/.codex/auth.json`：
 ```json
@@ -96,7 +102,7 @@ CC Switch 会自动生成 `auth.json` 和 `config.toml`。
 `data/.codex/config.toml`：
 ```toml
 model_provider = "custom"
-model = "gpt-5.4"
+model = "gpt-5.6-sol"
 model_reasoning_effort = "high"
 
 [model_providers.custom]
@@ -158,8 +164,8 @@ bash setup.sh --all       # 所有平台（U 盘版）
 
 Portable 版本的工作：
 - 打包 Rust 编译的 codex 二进制（每个平台独立）
-- 集成 CC Switch 自动写入 `auth.json` + `config.toml`
-- 适配 U 盘便携场景（`CODEX_HOME` 重定向、符号链接、数据隔离）
+- 自研网页配置中心自动写入 `auth.json` + `config.toml`
+- 适配 U 盘便携场景（`CODEX_HOME` 重定向、数据隔离，不碰宿主目录）
 - 设备绑定防复制
 
 ---

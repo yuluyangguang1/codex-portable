@@ -1,7 +1,7 @@
 @echo off
 setlocal enabledelayedexpansion
 chcp 65001 >nul 2>&1
-title Codex CLI Portable + CC Switch
+title Codex CLI Portable
 
 REM Clear conflicting env vars from inherited environment
 set "OPENAI_API_KEY="
@@ -20,18 +20,15 @@ set "SCRIPT_DIR=%~dp0"
 cd /d "%SCRIPT_DIR%"
 set "BIN_DIR=%SCRIPT_DIR%bin\windows-x64"
 set "PORTABLE_DATA=%SCRIPT_DIR%data"
-set "PORTABLE_CCS=%PORTABLE_DATA%\.cc-switch"
 set "PORTABLE_CODEX=%PORTABLE_DATA%\.codex"
 set "LIB_DIR=%SCRIPT_DIR%lib"
 set "LOCK_FILE=%PORTABLE_DATA%\.lock"
-set "LOCK_FILE2=%PORTABLE_CCS%\.bind"
+set "LOCK_FILE2=%PORTABLE_DATA%\.cc-switch\.bind"
 set "RUN_LOCK=%PORTABLE_DATA%\.running"
 
 REM Remove trailing backslash from SCRIPT_DIR for PS scripts
 set "SCRIPT_DIR_PS=%SCRIPT_DIR:~0,-1%"
 
-set "SYS_CCS=%USERPROFILE%\.cc-switch"
-set "SYS_CODEX=%USERPROFILE%\.codex"
 
 if not exist "!BIN_DIR!\codex.exe" (
   echo [ERROR] Codex CLI not found: !BIN_DIR!\codex.exe
@@ -107,34 +104,11 @@ exit /b 1
 
 :binding_done
 
-:: Kill any existing cc-switch
-set "WE_STARTED_CCS=0"
-tasklist /fi "ImageName eq cc-switch.exe" 2>nul | find /i "cc-switch.exe" >nul
-if !errorlevel! EQU 0 (
-  echo   [info] Stopping existing CC Switch...
-  taskkill /im cc-switch.exe /t >nul 2>&1
-  timeout /t 2 >nul 2>&1
-  taskkill /f /im cc-switch.exe /t >nul 2>&1
-)
 
 :: Setup portable directories
-if not exist "%PORTABLE_CCS%" mkdir "%PORTABLE_CCS%"
 if not exist "%PORTABLE_CODEX%" mkdir "%PORTABLE_CODEX%"
 
-:: Create junctions
-call :ensure_link "%SYS_CCS%" "%PORTABLE_CCS%"
-if !errorlevel! NEQ 0 (
-  echo   [ERROR] Cannot create link for .cc-switch
-  echo   Try enabling Developer Mode in Windows Settings.
-  pause
-  exit /b 1
-)
-call :ensure_link "%SYS_CODEX%" "%PORTABLE_CODEX%"
-if !errorlevel! NEQ 0 (
-  echo   [ERROR] Cannot create link for .codex
-  pause
-  exit /b 1
-)
+REM No host-directory junctions: never touch %USERPROFILE%\.codex (issue #1)
 
 :: Write run-lock (get cmd.exe PID via PowerShell parent chain)
 :: $PID = powershell PID → its parent = cmd.exe (the /c child) → its parent = our bat
@@ -151,7 +125,6 @@ for /L %%Q in (17590,1,17599) do (
 
 :: Always start config center (foreground popup)
 set "CONFIG_SERVER=%LIB_DIR%\config_server.py"
-set "WE_STARTED_CCS=0"
 
 REM Find Python: system > bundled
 set "PYTHON_CMD="
@@ -199,11 +172,7 @@ if defined PYTHON_CMD (
 :launch_codex
 :: Create binding lock
 if not exist "%LIB_DIR%\binding.ps1" goto :binding_create_done
-if exist "%LOCK_FILE%" goto :create_mirror
-powershell -NoProfile -ExecutionPolicy Bypass -File "%LIB_DIR%\binding.ps1" create "%SCRIPT_DIR_PS%" "%LOCK_FILE%" >nul 2>&1
-if exist "%LOCK_FILE%" echo   [ok] Bound to current drive.
-:create_mirror
-if exist "%LOCK_FILE2%" goto :binding_create_done
+goto :binding_create_done
 powershell -NoProfile -ExecutionPolicy Bypass -File "%LIB_DIR%\binding.ps1" create "%SCRIPT_DIR_PS%" "%LOCK_FILE2%" >nul 2>&1
 :binding_create_done
 
@@ -231,12 +200,6 @@ call :do_cleanup
 exit /b 0
 
 :do_cleanup
-if "!WE_STARTED_CCS!"=="1" (
-  taskkill /im cc-switch.exe /t >nul 2>&1
-  taskkill /f /im cc-switch.exe /t >nul 2>&1
-)
-call :remove_link "%SYS_CCS%"
-call :remove_link "%SYS_CODEX%"
 if exist "%RUN_LOCK%" rd /s /q "%RUN_LOCK%" >nul 2>&1
 exit /b 0
 
@@ -251,47 +214,3 @@ if exist "%LIB_DIR%\check-config.ps1" (
 )
 exit /b 0
 
-:ensure_link
-set "LINK=%~1"
-set "TARGET=%~2"
-if not exist "%LINK%" (
-  mklink /J "%LINK%" "%TARGET%" >nul 2>&1
-  if !errorlevel! EQU 0 exit /b 0
-  mklink /D "%LINK%" "%TARGET%" >nul 2>&1
-  exit /b !errorlevel!
-)
-fsutil reparsepoint query "%LINK%" >nul 2>&1
-if !errorlevel! EQU 0 exit /b 0
-REM Real directory (pre-existing system install)
-if exist "%LINK%\*" (
-  set "TARGET_EMPTY=1"
-  for /f %%X in ('dir /b /a "%TARGET%" 2^>nul ^| findstr /r ".*"') do set "TARGET_EMPTY=0"
-  if "!TARGET_EMPTY!"=="1" (
-    echo   [migrate] Moving existing %LINK% into portable folder...
-    xcopy /e /i /y /q "%LINK%" "%TARGET%" >nul 2>&1
-    if !errorlevel! EQU 0 (
-      rd /s /q "%LINK%" 2>nul
-    ) else (
-      echo   [ERROR] xcopy failed, keeping %LINK% intact
-      exit /b 1
-    )
-  ) else (
-    for /f "delims=" %%T in ('powershell -NoProfile -Command "Get-Date -Format yyyyMMddHHmmss" 2^>nul') do set "TS=%%T"
-    if not defined TS set "TS=%RANDOM%%RANDOM%"
-    echo   [warn] Portable target not empty, backing up system dir...
-    ren "%LINK%" "%~n1.before-portable.!TS!" >nul 2>&1
-  )
-  if exist "%LINK%" ren "%LINK%" "%~n1.bak.%RANDOM%" >nul 2>&1
-)
-if exist "%LINK%" rd "%LINK%" 2>nul
-mklink /J "%LINK%" "%TARGET%" >nul 2>&1
-if !errorlevel! EQU 0 exit /b 0
-mklink /D "%LINK%" "%TARGET%" >nul 2>&1
-exit /b !errorlevel!
-
-:remove_link
-set "LINK=%~1"
-if not exist "%LINK%" exit /b 0
-fsutil reparsepoint query "%LINK%" >nul 2>&1
-if !errorlevel! EQU 0 rd "%LINK%" >nul 2>&1
-exit /b 0

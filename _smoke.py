@@ -11,8 +11,6 @@ spec.loader.exec_module(m)
 tmp = tempfile.mkdtemp()
 from pathlib import Path
 m.DATA_DIR = Path(tmp)
-m.CCS_DIR = Path(tmp) / ".cc-switch"
-m.CCS_DB = m.CCS_DIR / "cc-switch.db"
 
 errors = []
 def check(name, cond, detail=""):
@@ -26,9 +24,9 @@ check("deepseek wire_api=responses", 'wire_api = "responses"' in toml, toml)
 check("deepseek model written", 'deepseek-v4-pro' in toml)
 
 # 2. save an OpenAI provider -> only model line (wire_api defaults to responses)
-m.save_provider("OpenAI", "https://api.openai.com/v1", "sk-test1234567890", "gpt-5.5")
+m.save_provider("OpenAI", "https://api.openai.com/v1", "sk-test1234567890", "gpt-5.6-sol")
 toml2 = (Path(tmp) / ".codex" / "config.toml").read_text()
-check("openai model line", 'model = "gpt-5.5"' in toml2)
+check("openai model line", 'model = "gpt-5.6-sol"' in toml2)
 check("openai no custom section", 'model_providers.custom' not in toml2)
 
 # 3. toml escape: malicious name with quote

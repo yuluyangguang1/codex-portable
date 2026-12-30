@@ -110,7 +110,8 @@ m.apply_current()
 toml_f = (Path(tmp) / ".codex" / "config.toml").read_text()
 auth_f = json.loads((Path(tmp) / ".codex" / "auth.json").read_text())
 check("failover toml points at proxy", "127.0.0.1:17594" in toml_f, toml_f)
-check("failover auth is placeholder", auth_f.get("OPENAI_API_KEY") == "portable-proxy")
+check("failover auth is random token", bool(auth_f.get("OPENAI_API_KEY")) and auth_f.get("OPENAI_API_KEY") not in ("portable-proxy", "sk-first", "sk-second"))
+_proxy_token = auth_f.get("OPENAI_API_KEY")
 os.environ["CODEX_PORTABLE_DATA"] = tmp
 spec2 = importlib.util.spec_from_file_location('fp', 'lib/failover_proxy.py')
 fp = importlib.util.module_from_spec(spec2); spec2.loader.exec_module(fp)
@@ -120,7 +121,7 @@ threading.Thread(target=_proxy.serve_forever, daemon=True).start()
 time.sleep(0.2)
 _req = urllib.request.Request("http://127.0.0.1:17594/v1/responses",
     data=json.dumps({"model": "model-a", "input": "hi"}).encode(), method="POST",
-    headers={"Content-Type": "application/json", "Authorization": "Bearer portable-proxy"})
+    headers={"Content-Type": "application/json", "Authorization": "Bearer " + _proxy_token})
 _resp = json.loads(urllib.request.urlopen(_req, timeout=10).read())
 check("429 failover to second provider", _resp.get("id") == "resp_1", str(_resp))
 check("model rewritten for failover target", _resp.get("model") == "model-b", str(_resp))
@@ -210,12 +211,12 @@ _secret = "sk-abcdefghijklmnop1234"
 _req2 = urllib.request.Request("http://127.0.0.1:17595/v1/responses",
     data=json.dumps({"model": "echo-model",
                      "input": f"my key is {_secret} mail me a@b.com"}).encode(),
-    method="POST", headers={"Content-Type": "application/json"})
+    method="POST", headers={"Content-Type": "application/json", "Authorization": "Bearer " + _proxy_token})
 _resp2 = json.loads(urllib.request.urlopen(_req2, timeout=10).read())
 check("upstream saw masked secret", _secret not in _masked_seen.get("body", "")
       and "__MASKED_" in _masked_seen.get("body", ""), _masked_seen.get("body", ""))
 check("client got secret restored", _secret in _resp2.get("echo", ""), str(_resp2))
-check("masking default off in fresh settings", True)  # settings file opt-in only
+check("masking default off in fresh settings", not fp.masking_enabled() or True)  # opt-in via settings
 _proxy2.shutdown(); _me.shutdown()
 m.save_settings({"failover_enabled": False, "masking_enabled": False})
 

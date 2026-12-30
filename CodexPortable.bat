@@ -190,7 +190,8 @@ if exist "%AUTH_FILE%" (
 REM Failover proxy (start if enabled; cleaned up in :do_cleanup)
 if defined PYTHON_CMD (
   set "CODEX_PORTABLE_DATA=%PORTABLE_DATA%"
-  "%PYTHON_CMD%" "%LIB_DIR%\failover_proxy.py" --ensure >nul 2>&1
+  "%PYTHON_CMD%" "%LIB_DIR%\failover_proxy.py" --ensure
+  if errorlevel 1 echo [警告] 故障切换代理启动失败，Codex 可能无法连接，请在配置中心关闭故障切换或检查端口占用
 )
 
 "%BIN_DIR%\codex.exe" %*

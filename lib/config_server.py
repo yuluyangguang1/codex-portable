@@ -248,6 +248,7 @@ DEFAULT_CATALOG_SOURCES = [
 ]
 
 _catalog_lock = threading.Lock()
+_store_lock = threading.RLock()
 
 
 def _read_catalog_file(file_path):
@@ -468,6 +469,11 @@ def _import_legacy_cc_switch():
 
 
 def _save_store(store):
+    with _store_lock:
+        return _save_store_locked(store)
+
+
+def _save_store_locked(store):
     path = _store_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     _atomic_write(path, json.dumps(store, ensure_ascii=False, indent=2))
@@ -1692,8 +1698,9 @@ class Handler(BaseHTTPRequestHandler):
                         base_url = prov.get("base_url", "")
                         api_key = prov.get("api_key", "")
                 import urllib.parse as _up
-                host = (_up.urlparse(base_url).hostname or "").lower()
-                if host.startswith("169.254.") or host == "metadata.google.internal":
+                _parsed_live = _up.urlparse(base_url)
+                host = (_parsed_live.hostname or "").lower()
+                if _parsed_live.scheme not in ("http", "https") or host.startswith("169.254.") or host == "metadata.google.internal":
                     self._json({"ok": False, "error": "URL not allowed"}, 400)
                 else:
                     self._json({"ok": True, **fetch_live_models(

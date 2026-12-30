@@ -132,13 +132,16 @@ def mask_text(text):
     """Replace likely secrets with __MASKED_n__ placeholders.
     Returns (masked_text, {placeholder: original})."""
     mapping = {}
+    _mask_nonce = secrets.token_hex(4)
+    while f"__MASKED_{_mask_nonce}_" in text:
+        _mask_nonce = secrets.token_hex(4)
 
     def repl(m):
         original = m.group(0)
         for ph, orig in mapping.items():
             if orig == original:
                 return ph
-        ph = f"__MASKED_{len(mapping) + 1}__"
+        ph = f"__MASKED_{_mask_nonce}_{len(mapping) + 1}__"
         mapping[ph] = original
         return ph
 
@@ -239,7 +242,9 @@ class ProxyHandler(BaseHTTPRequestHandler):
                     body = masked.encode("utf-8")
                     _log(f"masked {len(mask_map)} secret(s)")
             except Exception:
-                mask_map = {}
+                self._send_json(400, {"error": {"message":
+                    "masking enabled but request is not UTF-8; refused"}})
+                return
         last_status, last_body, last_ctype = 502, b"", "application/json"
         _deadline = time.time() + 900
         for prov in providers:

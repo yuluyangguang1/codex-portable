@@ -5,9 +5,11 @@ Codex CLI Portable — 配置中心 (Config Center)
 A self-contained, dependency-free (stdlib-only) local web config panel,
 styled consistently with the OpenClaw / Hermes / Claude portable config centers.
 
-It reads and writes the cc-switch SQLite database at data/.cc-switch/cc-switch.db
-AND the codex-native auth.json + config.toml at data/.codex/. Both stores stay
-in sync so the launcher, cc-switch GUI, and this panel are interoperable.
+Provider profiles live in our own JSON store at
+data/.codex-portable/providers.json; the active provider is written to the
+codex-native auth.json + config.toml at data/.codex/. Nothing outside the
+portable folder is read or written. A legacy data/.cc-switch/cc-switch.db
+from older versions is imported read-only, once, on first run.
 
 Usage:
   python3 lib/config_server.py            # serve on 127.0.0.1:17590
@@ -31,8 +33,6 @@ from pathlib import Path
 SCRIPT_DIR = Path(__file__).parent.resolve()
 PORTABLE_ROOT = SCRIPT_DIR.parent if SCRIPT_DIR.name == "lib" else SCRIPT_DIR
 DATA_DIR = PORTABLE_ROOT / "data"
-CCS_DIR = DATA_DIR / ".cc-switch"
-CCS_DB = CCS_DIR / "cc-switch.db"
 
 def _read_version():
     vf = PORTABLE_ROOT / "VERSION"
@@ -43,8 +43,7 @@ def _read_version():
 
 VERSION = _read_version()
 
-PORT = 17590          # config-center port (distinct from cc-switch GUI)
-APP_TYPE = "codex"    # which cc-switch app_type this panel manages
+PORT = 17590          # config-center port
 
 # Per-process CSRF token (same design as claude-portable + openclaw).
 SERVER_TOKEN = secrets.token_hex(32)
@@ -60,11 +59,7 @@ PROVIDERS = [
     {"id": "openai", "name": "OpenAI 官方", "base_url": "https://api.openai.com/v1",
      "models": ["gpt-5.6-sol-pro", "gpt-5.6-sol", "gpt-5.6-terra-pro", "gpt-5.6-terra",
                 "gpt-5.6-luna-pro", "gpt-5.6-luna",
-                "gpt-5.5-pro", "gpt-5.5", "gpt-5.4-pro", "gpt-5.4",
-                "gpt-5.4-mini", "gpt-5.4-nano", "gpt-5.1-codex-max",
-                "gpt-5.1-codex-mini", "gpt-5.1-codex", "gpt-5.1", "gpt-5-mini", "gpt-5-nano",
-                "o4-mini-high", "o4-mini", "o3", "o3-mini",
-                "gpt-4.1", "gpt-4.1-mini"],
+                "gpt-5.5-pro", "gpt-5.5"],
      "key_hint": "sk-...", "note": "官方直连，GPT-5.6 Sol/Terra/Luna 最新",
      "tags": ["hot"]},
     {"id": "anthropic", "name": "Anthropic (Claude)", "base_url": "https://api.anthropic.com/v1",
@@ -373,119 +368,117 @@ def _fetch_catalog_sources():
 
 
 # ═══════════════════════════════════════════════════════════════
-#  cc-switch DB read / write
+#  Provider store (our own JSON; no cc-switch)
 # ═══════════════════════════════════════════════════════════════
-def _connect():
-    CCS_DIR.mkdir(parents=True, exist_ok=True)
-    return sqlite3.connect(str(CCS_DB), timeout=5.0)
+def _store_path():
+    return DATA_DIR / ".codex-portable" / "providers.json"
 
 
-def _ensure_schema(db):
-    """Create the providers table if the DB is brand new, matching the
-    cc-switch column layout so the GUI stays interoperable."""
-    db.execute("""
-        CREATE TABLE IF NOT EXISTS providers (
-            id TEXT NOT NULL,
-            app_type TEXT NOT NULL,
-            name TEXT NOT NULL,
-            settings_config TEXT NOT NULL,
-            website_url TEXT,
-            category TEXT,
-            created_at INTEGER,
-            sort_index INTEGER,
-            notes TEXT,
-            icon TEXT,
-            icon_color TEXT,
-            meta TEXT NOT NULL DEFAULT '{}',
-            is_current BOOLEAN NOT NULL DEFAULT 0,
-            in_failover_queue BOOLEAN NOT NULL DEFAULT 0,
-            PRIMARY KEY (id, app_type)
-        )
-    """)
-    db.commit()
+def _legacy_db_path():
+    return DATA_DIR / ".cc-switch" / "cc-switch.db"
 
 
-def read_current():
-    """Return the currently-active codex provider as a dict, or None."""
-    if not CCS_DB.exists():
-        return None
-    db = _connect()
+def _empty_store():
+    return {"version": 1, "current_id": None, "providers": []}
+
+
+def _load_store():
+    """Load providers.json; on first run, import legacy cc-switch DB
+    read-only (old portable data) so existing users keep their keys."""
+    path = _store_path()
+    if path.exists():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and isinstance(data.get("providers"), list):
+                return data
+        except Exception:
+            pass
+        return _empty_store()
+    store = _import_legacy_cc_switch()
+    if store["providers"]:
+        _save_store(store)
+    return store
+
+
+def _import_legacy_cc_switch():
+    store = _empty_store()
+    legacy = _legacy_db_path()
+    if not legacy.exists():
+        return store
     try:
-        row = db.execute(
-            "SELECT id, name, settings_config FROM providers "
-            "WHERE app_type=? AND is_current=1 LIMIT 1", (APP_TYPE,)
-        ).fetchone()
-        if not row:
-            return None
-        cfg = json.loads(row[2])
-        env = cfg.get("env", {})
-        return {
-            "id": row[0], "name": row[1],
-            "base_url": (env.get("OPENAI_BASE_URL") or "").strip(),
-            "api_key": (env.get("OPENAI_API_KEY") or "").strip(),
-            "model": (env.get("CODEX_MODEL") or "").strip(),
-        }
-    except Exception:
-        return None
-    finally:
-        db.close()
-
-
-def list_providers():
-    out = []
-    if not CCS_DB.exists():
-        return out
-    try:
-        db = _connect()
+        db = sqlite3.connect(f"file:{legacy}?mode=ro", uri=True, timeout=5.0)
         try:
             rows = db.execute(
-                "SELECT id, name, is_current FROM providers WHERE app_type=? "
-                "ORDER BY is_current DESC, name", (APP_TYPE,)
-            ).fetchall()
-            for r in rows:
-                out.append({"id": r[0], "name": r[1], "active": bool(r[2])})
+                "SELECT id, name, settings_config, is_current FROM providers "
+                "WHERE app_type='codex'").fetchall()
         finally:
             db.close()
     except Exception:
-        pass
+        return store
+    for pid, name, settings, is_current in rows:
+        try:
+            env = (json.loads(settings or "{}") or {}).get("env", {})
+        except Exception:
+            continue
+        base_url = (env.get("OPENAI_BASE_URL") or "").strip()
+        api_key = (env.get("OPENAI_API_KEY") or "").strip()
+        if not base_url or not api_key:
+            continue
+        store["providers"].append({
+            "id": pid or str(uuid.uuid4()), "name": name or "Custom",
+            "base_url": base_url, "api_key": api_key,
+            "model": (env.get("CODEX_MODEL") or "").strip(),
+            "created_at": int(time.time() * 1000),
+        })
+        if is_current:
+            store["current_id"] = store["providers"][-1]["id"]
+    if store["providers"] and not store["current_id"]:
+        store["current_id"] = store["providers"][0]["id"]
+    return store
+
+
+def _save_store(store):
+    path = _store_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _atomic_write(path, json.dumps(store, ensure_ascii=False, indent=2))
+
+
+def read_current():
+    """Return the currently-active provider as a dict, or None."""
+    store = _load_store()
+    for prov in store["providers"]:
+        if prov.get("id") == store.get("current_id"):
+            return dict(prov)
+    return None
+
+
+def list_providers():
+    store = _load_store()
+    out = [{"id": p["id"], "name": p["name"],
+            "active": p["id"] == store.get("current_id")}
+           for p in store["providers"]]
+    out.sort(key=lambda p: (not p["active"], p["name"]))
     return out
 
 
 def save_provider(name, base_url, api_key, model):
-    """Insert/replace a provider row and mark it current. Writes the
-    cc-switch settings_config shape for codex (OPENAI_API_KEY +
-    OPENAI_BASE_URL), so the launcher and cc-switch GUI both read it."""
+    """Save a provider profile, mark it current, and write the
+    codex-native auth.json + config.toml under data/.codex/."""
     base_url = (base_url or "").strip().rstrip("/")
     api_key = (api_key or "").strip()
     model = (model or "").strip()
     if not base_url or not api_key:
         raise ValueError("base_url 和 api_key 不能为空")
 
-    env = {
-        "OPENAI_BASE_URL": base_url,
-        "OPENAI_API_KEY": api_key,
-    }
-    if model:
-        env["CODEX_MODEL"] = model
-    settings = {"env": env}
-    meta = {"apiFormat": "openai"}
-
-    db = _connect()
-    try:
-        _ensure_schema(db)
-        pid = str(uuid.uuid4())
-        db.execute("UPDATE providers SET is_current=0 WHERE app_type=?", (APP_TYPE,))
-        db.execute(
-            "INSERT INTO providers (id, app_type, name, settings_config, "
-            "created_at, sort_index, meta, is_current) "
-            "VALUES (?,?,?,?,?,?,?,1)",
-            (pid, APP_TYPE, name or "Custom",
-             json.dumps(settings, ensure_ascii=False),
-             int(time.time() * 1000), 0, json.dumps(meta)),
-        )
-        db.commit()
-    finally:
-        db.close()
+    store = _load_store()
+    pid = str(uuid.uuid4())
+    store["providers"].append({
+        "id": pid, "name": name or "Custom", "base_url": base_url,
+        "api_key": api_key, "model": model,
+        "created_at": int(time.time() * 1000),
+    })
+    store["current_id"] = pid
+    _save_store(store)
 
     # Also write auth.json + config.toml for codex CLI direct consumption.
     # Codex reads CODEX_HOME/auth.json for the key and config.toml for
@@ -504,7 +497,7 @@ def save_provider(name, base_url, api_key, model):
         # and "chat" (OpenAI-compatible, for third-party providers).
         # Use "chat" for non-OpenAI providers that don't support /v1/responses.
         toml_lines.append('model_provider = "custom"')
-        toml_lines.append(f'model = "{_toml_escape(model or "gpt-5.5")}"')
+        toml_lines.append(f'model = "{_toml_escape(model or "gpt-5.6-sol")}"')
         toml_lines.append("")
         toml_lines.append("[model_providers.custom]")
         toml_lines.append(f'name = "{_toml_escape(name or "Custom")}"')
@@ -629,14 +622,16 @@ def _safe_read(path):
 
 
 def activate_provider(pid):
-    db = _connect()
-    try:
-        db.execute("UPDATE providers SET is_current=0 WHERE app_type=?", (APP_TYPE,))
-        db.execute("UPDATE providers SET is_current=1 WHERE id=? AND app_type=?",
-                   (pid, APP_TYPE))
-        db.commit()
-    finally:
-        db.close()
+    store = _load_store()
+    for prov in store["providers"]:
+        if prov.get("id") == pid:
+            store["current_id"] = pid
+            _save_store(store)
+            # Re-apply to auth.json + config.toml
+            save_provider(prov["name"], prov["base_url"],
+                          prov["api_key"], prov.get("model", ""))
+            return
+    raise ValueError("provider not found")
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -644,61 +639,38 @@ def activate_provider(pid):
 #  diagnose / unbind
 # ═══════════════════════════════════════════════════════════════
 def export_config():
-    out = {"version": 1, "app_type": APP_TYPE, "exported_at": int(time.time()),
-           "providers": []}
-    if not CCS_DB.exists():
-        return out
-    try:
-        db = _connect()
-        rows = db.execute(
-            "SELECT id, name, settings_config, meta, is_current "
-            "FROM providers WHERE app_type=?", (APP_TYPE,)
-        ).fetchall()
-        db.close()
-        for r in rows:
-            out["providers"].append({
-                "id": r[0], "name": r[1],
-                "settings_config": json.loads(r[2] or "{}"),
-                "meta": json.loads(r[3] or "{}"),
-                "is_current": bool(r[4]),
-            })
-    except Exception:
-        pass
-    return out
+    store = _load_store()
+    return {"version": 2, "exported_at": int(time.time()),
+            "current_id": store.get("current_id"),
+            "providers": store["providers"]}
 
 
 def import_config(blob):
     if not isinstance(blob, dict) or not isinstance(blob.get("providers"), list):
         raise ValueError("无效的配置文件格式")
-    db = _connect()
-    try:
-        _ensure_schema(db)
-        count = 0
-        current_id = None
-        for p in blob["providers"]:
-            pid = p.get("id") or str(uuid.uuid4())
-            name = p.get("name") or "Imported"
-            settings = p.get("settings_config") or {}
-            meta = p.get("meta") or {}
-            if not settings.get("env"):
-                continue
-            db.execute(
-                "INSERT OR REPLACE INTO providers (id, app_type, name, "
-                "settings_config, created_at, sort_index, meta, is_current) "
-                "VALUES (?,?,?,?,?,?,?,0)",
-                (pid, APP_TYPE, name, json.dumps(settings, ensure_ascii=False),
-                 int(time.time() * 1000), 0, json.dumps(meta)),
-            )
-            count += 1
-            if p.get("is_current"):
-                current_id = pid
-        if current_id:
-            db.execute("UPDATE providers SET is_current=0 WHERE app_type=?", (APP_TYPE,))
-            db.execute("UPDATE providers SET is_current=1 WHERE id=? AND app_type=?",
-                       (current_id, APP_TYPE))
-        db.commit()
-    finally:
-        db.close()
+    store = _load_store()
+    count = 0
+    current_id = None
+    for p in blob["providers"]:
+        # Accept both new shape and legacy cc-switch export shape.
+        env = ((p.get("settings_config") or {}).get("env") or {})
+        base_url = (p.get("base_url") or env.get("OPENAI_BASE_URL") or "").strip()
+        api_key = (p.get("api_key") or env.get("OPENAI_API_KEY") or "").strip()
+        if not base_url or not api_key:
+            continue
+        pid = p.get("id") or str(uuid.uuid4())
+        entry = {"id": pid, "name": p.get("name") or "Imported",
+                 "base_url": base_url, "api_key": api_key,
+                 "model": (p.get("model") or env.get("CODEX_MODEL") or "").strip(),
+                 "created_at": int(time.time() * 1000)}
+        store["providers"] = [x for x in store["providers"] if x["id"] != pid]
+        store["providers"].append(entry)
+        count += 1
+        if p.get("is_current") or blob.get("current_id") == pid:
+            current_id = pid
+    if current_id:
+        store["current_id"] = current_id
+    _save_store(store)
     return count
 
 
@@ -848,7 +820,7 @@ def _match_catalog_id(base_url):
 
 def unbind_device():
     removed = 0
-    for lf in (DATA_DIR / ".lock", CCS_DIR / ".bind"):
+    for lf in (DATA_DIR / ".lock", DATA_DIR / ".cc-switch" / ".bind"):
         try:
             if lf.exists():
                 lf.unlink()
@@ -859,20 +831,15 @@ def unbind_device():
 
 
 def reset_config():
-    """Delete all codex providers from cc-switch DB and remove config files.
+    """Delete all saved providers and remove codex config files.
     Also regenerates the CSRF token so the old token is invalidated."""
     global SERVER_TOKEN
-    SERVER_TOKEN = secrets.token_hex(32)
-    removed = 0
-    if CCS_DB.exists():
-        try:
-            db = _connect()
-            cur = db.execute("DELETE FROM providers WHERE app_type=?", (APP_TYPE,))
-            removed = cur.rowcount
-            db.commit()
-            db.close()
-        except Exception:
-            pass
+    SERVER_TOKEN = secrets.token_urlsafe(32)
+    removed = len(_load_store()["providers"])
+    try:
+        _store_path().unlink()
+    except Exception:
+        pass
     codex_dir = DATA_DIR / ".codex"
     for f in ("auth.json", "config.toml"):
         try:
@@ -882,9 +849,6 @@ def reset_config():
         except Exception:
             pass
     return removed
-
-
-
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -1252,7 +1216,7 @@ def main():
     runtime = {"config_port": actual, "config_url": url,
                "pid": os.getpid()}  # token excluded — never read by launchers
     try:
-        _atomic_write(DATA_DIR / ".cc-switch" / "runtime.json",
+        _atomic_write(DATA_DIR / ".codex-portable" / "runtime.json",
                       _json.dumps(runtime, indent=2))
     except Exception:
         pass

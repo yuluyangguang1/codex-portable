@@ -356,7 +356,7 @@ code{font-family:var(--font-mono);border:1px solid var(--border);padding:1px 6px
     <div class="panel" data-panel="saved">
       <div class="section">
         <h2>已保存的供应商</h2>
-        <div class="desc">点击切换当前生效的供应商（配置保存在便携包内）。</div>
+        <div class="desc">点击切换当前生效的供应商（配置保存在便携包内）。余额为供应商接口返回值，查不到的显示「未知」；点 ↻ 手动刷新（缓存 10 分钟）。</div>
         <div class="saved-list" id="saved-list"></div>
       </div>
     </div>
@@ -700,10 +700,29 @@ function renderSavedList(){
   const sl=document.getElementById('saved-list');sl.innerHTML='';
   (STATE.saved||[]).forEach(s=>{
     const d=document.createElement('div');d.className='saved-item';
-    d.innerHTML='<span>'+esc(s.name)+'</span>'+(s.active?'<span class="badge">当前</span>':'<button class="ghost" style="padding:5px 12px;font-size:10px" onclick="activate('+JSON.stringify(s.id)+')">切换</button>');
+    d.innerHTML='<span>'+esc(s.name)+(s.model?' <span style="color:var(--fg-muted)">'+esc(s.model)+'</span>':'')+'</span>'
+      +'<span style="display:flex;align-items:center;gap:8px">'
+      +'<span class="quota" id="quota-'+esc(s.id)+'" title="剩余额度">额度 …</span>'
+      +'<button class="ghost" style="padding:5px 8px;font-size:10px" title="刷新额度" onclick="loadQuota('+JSON.stringify(s.id)+',true)">↻</button>'
+      +(s.active?'<span class="badge">当前</span>':'<button class="ghost" style="padding:5px 12px;font-size:10px" onclick="activate('+JSON.stringify(s.id)+')">切换</button>')
+      +'</span>';
     sl.appendChild(d);
+    loadQuota(s.id,false);
   });
   if(!STATE.saved||!STATE.saved.length)sl.innerHTML='<div class="hint">还没有保存的供应商</div>';
+}
+
+async function loadQuota(id,refresh){
+  const el=document.getElementById('quota-'+id);
+  if(el&&refresh)el.textContent='额度 …';
+  try{
+    const r=await api('/api/quota','POST',{id:id,refresh:!!refresh});
+    if(!el)return;
+    if(r.ok&&r.quota){
+      el.textContent='额度 '+r.quota.display;
+      el.title=r.quota.known?('来源: '+r.quota.source+(r.quota.cached?'（缓存）':'')):'该供应商未提供余额接口';
+    }else{el.textContent='额度 未知'}
+  }catch(e){if(el)el.textContent='额度 未知'}
 }
 
 async function activate(id){try{const r=await api('/api/activate','POST',{id});if(r.ok){toast('已切换','ok');setTimeout(load,600)}else toast('切换失败: '+(r.error||''),'err')}catch(e){toast('切换失败: '+e,'err')}}

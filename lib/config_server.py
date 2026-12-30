@@ -454,7 +454,8 @@ def read_current():
 
 def list_providers():
     store = _load_store()
-    out = [{"id": p["id"], "name": p["name"],
+    out = [{"id": p["id"], "name": p["name"], "base_url": p.get("base_url", ""),
+            "model": p.get("model", ""),
             "active": p["id"] == store.get("current_id")}
            for p in store["providers"]]
     out.sort(key=lambda p: (not p["active"], p["name"]))
@@ -852,6 +853,158 @@ def reset_config():
 
 
 # ═══════════════════════════════════════════════════════════════
+#  Quota / balance display (magpie-inspired)
+#  Only providers with a known balance endpoint report a number;
+#  everything else is honestly "未知" — never fabricated.
+# ═══════════════════════════════════════════════════════════════
+QUOTA_CACHE_TTL = 600  # seconds
+
+
+def _quota_cache_path():
+    return DATA_DIR / ".codex-portable" / "quota-cache.json"
+
+
+def _http_get_json(url, api_key, timeout=8):
+    req = urllib.request.Request(url, method="GET", headers={
+        "authorization": f"Bearer {api_key}",
+        "user-agent": "CodexPortable/ConfigCenter",
+        "accept": "application/json",
+    })
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read(262144).decode("utf-8", "replace"))
+
+
+def _quota_candidates(base_url):
+    """Known balance endpoints, most specific first."""
+    import urllib.parse
+    base = (base_url or "").strip().rstrip("/")
+    parsed = urllib.parse.urlparse(base)
+    host = (parsed.hostname or "").lower()
+    origin = f"{parsed.scheme}://{parsed.netloc}"
+    urls = []
+    if "openrouter.ai" in host:
+        urls += ["https://openrouter.ai/api/v1/auth/key",
+                 "https://openrouter.ai/api/v1/credits"]
+    if "deepseek.com" in host:
+        urls.append("https://api.deepseek.com/user/balance")
+    if "siliconflow" in host:
+        urls.append(origin + "/v1/user/info")
+    if "moonshot" in host or "kimi.com" in host:
+        urls.append(origin + "/v1/users/me/balance")
+    # Generic OpenAI-compatible / one-api style endpoints (best effort;
+    # a 404 simply means this provider does not expose balance).
+    urls += [base + "/dashboard/billing/credit_grants",
+             base + "/user/balance",
+             origin + "/user/balance",
+             base + "/users/me/balance"]
+    seen, out = set(), []
+    for u in urls:
+        if u not in seen:
+            seen.add(u)
+            out.append(u)
+    return out
+
+
+_BALANCE_KEYS = ("limit_remaining", "total_available", "total_balance",
+                 "totalBalance", "available_balance", "balance",
+                 "remaining", "credits_remaining", "remaining_quota")
+
+
+def _extract_balance(obj, depth=0):
+    """Find a balance number in a provider response. Returns
+    (amount, currency) or None. Deliberately conservative: only keys
+    that unambiguously mean remaining balance."""
+    if depth > 4 or obj is None:
+        return None
+    if isinstance(obj, dict):
+        # DeepSeek shape: {"balance_infos": [{"currency": "CNY",
+        #   "total_balance": "110.00", ...}], "is_available": true}
+        infos = obj.get("balance_infos")
+        if isinstance(infos, list) and infos and isinstance(infos[0], dict):
+            got = _extract_balance(infos[0], depth + 1)
+            if got:
+                return got
+        currency = obj.get("currency") or obj.get("unit") or ""
+        for key in _BALANCE_KEYS:
+            if key in obj and obj[key] is not None:
+                try:
+                    return float(obj[key]), str(currency)
+                except (TypeError, ValueError):
+                    pass
+        for key in ("data", "result", "info"):
+            if key in obj:
+                got = _extract_balance(obj[key], depth + 1)
+                if got:
+                    return got
+    return None
+
+
+def fetch_quota(base_url, api_key):
+    """Query a provider balance. Returns a dict; known=False means the
+    provider exposes no usable balance endpoint (display 未知)."""
+    base_url = (base_url or "").strip().rstrip("/")
+    api_key = (api_key or "").strip()
+    result = {"known": False, "display": "未知", "amount": None,
+              "currency": "", "source": "", "checked_at": int(time.time()),
+              "error": ""}
+    if not base_url or not api_key:
+        result["error"] = "缺少 base_url 或 api_key"
+        return result
+    last_err = ""
+    for url in _quota_candidates(base_url):
+        try:
+            payload = _http_get_json(url, api_key)
+        except Exception as e:  # 404/auth/network → try next candidate
+            last_err = str(e)[:120]
+            continue
+        got = _extract_balance(payload)
+        if got is None:
+            continue
+        amount, currency = got
+        # OpenRouter reports USD; default currency by host when absent.
+        if not currency and "openrouter.ai" in base_url:
+            currency = "USD"
+        if not currency and "deepseek" in base_url:
+            currency = "CNY"
+        result.update({"known": True, "amount": amount, "currency": currency,
+                       "source": url,
+                       "display": (f"{currency} {amount:,.2f}" if currency
+                                   else f"{amount:,.2f}")})
+        return result
+    result["error"] = last_err
+    return result
+
+
+def provider_quota(provider_id, refresh=False):
+    """Quota for a saved provider, with a 10-minute on-disk cache
+    (amounts only — never keys)."""
+    store = _load_store()
+    prov = next((p for p in store["providers"] if p.get("id") == provider_id), None)
+    if not prov:
+        raise ValueError("provider not found")
+    cache = {}
+    try:
+        cache = json.loads(_quota_cache_path().read_text(encoding="utf-8"))
+        if not isinstance(cache, dict):
+            cache = {}
+    except Exception:
+        cache = {}
+    hit = cache.get(provider_id)
+    if (not refresh and isinstance(hit, dict)
+            and time.time() - hit.get("checked_at", 0) < QUOTA_CACHE_TTL):
+        return dict(hit, cached=True)
+    result = fetch_quota(prov.get("base_url", ""), prov.get("api_key", ""))
+    cache[provider_id] = result
+    try:
+        _quota_cache_path().parent.mkdir(parents=True, exist_ok=True)
+        _atomic_write(_quota_cache_path(),
+                      json.dumps(cache, ensure_ascii=False, indent=2))
+    except Exception:
+        pass
+    return dict(result, cached=False)
+
+
+# ═══════════════════════════════════════════════════════════════
 #  API key connectivity test
 # ═══════════════════════════════════════════════════════════════
 def test_key(base_url, api_key, model):
@@ -1171,6 +1324,10 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     ok, msg = test_key(_url, data.get("api_key", ""), data.get("model", ""))
                     self._json({"ok": ok, "message": msg})
+            elif self.path == "/api/quota":
+                q = provider_quota(data.get("id", ""),
+                                   refresh=bool(data.get("refresh")))
+                self._json({"ok": True, "quota": q})
             elif self.path == "/api/activate":
                 activate_provider(data.get("id", ""))
                 self._json({"ok": True})

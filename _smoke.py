@@ -11,6 +11,7 @@ spec.loader.exec_module(m)
 tmp = tempfile.mkdtemp()
 from pathlib import Path
 m.DATA_DIR = Path(tmp)
+m.BACKUP_DIR = Path(tmp) / ".backups"
 
 errors = []
 def check(name, cond, detail=""):
@@ -51,6 +52,34 @@ check("auth.json has key", auth.get("OPENAI_API_KEY") == "gsk_test1234567890")
 # 5. read_current returns the saved provider
 cur = m.read_current()
 check("read_current works", cur is not None and cur.get("base_url"))
+
+# 5b. quota: mock provider with a DeepSeek-shaped balance endpoint
+from http.server import BaseHTTPRequestHandler as _BH, ThreadingHTTPServer
+class _Mock(_BH):
+    def log_message(self, *a): pass
+    def do_GET(self):
+        if self.path.endswith("/user/balance"):
+            body = json.dumps({"is_available": True, "balance_infos":
+                [{"currency": "CNY", "total_balance": "42.50"}]}).encode()
+            self.send_response(200); self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body))); self.end_headers()
+            self.wfile.write(body)
+        else:
+            self.send_response(404); self.end_headers()
+_mock = ThreadingHTTPServer(('127.0.0.1', 0), _Mock)
+threading.Thread(target=_mock.serve_forever, daemon=True).start()
+_mock_base = f"http://127.0.0.1:{_mock.server_address[1]}/v1"
+q = m.fetch_quota(_mock_base, "sk-mock")
+check("quota known from mock", q["known"] and q["amount"] == 42.5, str(q))
+check("quota display", "42.50" in q["display"], q["display"])
+pid_q = m.save_provider("MockQuota", _mock_base, "sk-mock", "mock-model")
+q2 = m.provider_quota(pid_q)
+check("provider_quota + cache file", q2["known"] and (Path(tmp)/".codex-portable"/"quota-cache.json").exists())
+q3 = m.provider_quota(pid_q)
+check("provider_quota cached", q3.get("cached") is True)
+q4 = m.fetch_quota("http://127.0.0.1:9/v1", "sk-x")
+check("quota unknown not fabricated", (not q4["known"]) and q4["display"] == "未知", str(q4))
+_mock.shutdown()
 
 # 6. start server, test endpoints
 srv_mod = m

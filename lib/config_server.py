@@ -300,10 +300,18 @@ def _sanitize_catalog(raw):
         if isinstance(item.get("tags"), list):
             p["tags"] = [t for t in item["tags"] if isinstance(t, str)
                          and re.match(r'^[a-z]{1,12}$', t)][:8]
-        if isinstance(item.get("base"), str):
-            p["base"] = item["base"].strip()[:500]
-        if isinstance(item.get("desc"), str):
-            p["desc"] = clean_text(item.get("desc"), 200)
+        _base = item.get("base") or item.get("base_url")
+        if isinstance(_base, str):
+            p["base"] = _base.strip()[:500]
+            p["base_url"] = p["base"]
+        _desc = item.get("desc") or item.get("note")
+        if isinstance(_desc, str):
+            p["desc"] = clean_text(_desc, 200)
+            p["note"] = p["desc"]
+        p.setdefault("note", "")
+        p.setdefault("base_url", "")
+        p["key_hint"] = clean_text(item.get("key_hint"), 80) or "粘贴 API Key"
+        p["custom"] = bool(item.get("custom") or item.get("isCustom"))
         link = item.get("link")
         if isinstance(link, str) and link.startswith("https://"):
             p["link"] = link[:300]
@@ -390,9 +398,16 @@ def _load_store():
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
             if isinstance(data, dict) and isinstance(data.get("providers"), list):
+                data["providers"] = [
+                    x for x in data["providers"]
+                    if isinstance(x, dict) and x.get("id") and x.get("name")]
                 return data
         except Exception:
-            pass
+            try:
+                path.replace(path.with_suffix(
+                    ".corrupt-%d.json" % int(time.time())))
+            except Exception:
+                pass
         return _empty_store()
     store = _import_legacy_cc_switch()
     if store["providers"]:
@@ -402,6 +417,8 @@ def _load_store():
 
 def _import_legacy_cc_switch():
     store = _empty_store()
+    if (DATA_DIR / ".codex-portable" / ".legacy-imported").exists():
+        return store
     legacy = _legacy_db_path()
     if not legacy.exists():
         return store
@@ -425,7 +442,7 @@ def _import_legacy_cc_switch():
         if not base_url or not api_key:
             continue
         store["providers"].append({
-            "id": pid or str(uuid.uuid4()), "name": name or "Custom",
+            "id": (pid if pid and all(c.isalnum() or c in "-_" for c in str(pid)) else str(uuid.uuid4())), "name": name or "Custom",
             "base_url": base_url, "api_key": api_key,
             "model": (env.get("CODEX_MODEL") or "").strip(),
             "created_at": int(time.time() * 1000),
@@ -468,16 +485,27 @@ def save_provider(name, base_url, api_key, model):
     base_url = (base_url or "").strip().rstrip("/")
     api_key = (api_key or "").strip()
     model = (model or "").strip()
-    if not base_url or not api_key:
-        raise ValueError("base_url 和 api_key 不能为空")
-
+    if not base_url:
+        raise ValueError("base_url 不能为空")
     store = _load_store()
-    pid = str(uuid.uuid4())
-    store["providers"].append({
-        "id": pid, "name": name or "Custom", "base_url": base_url,
-        "api_key": api_key, "model": model,
-        "created_at": int(time.time() * 1000),
-    })
+    existing = next((x for x in store["providers"]
+                     if x.get("base_url") == base_url
+                     and x.get("name") == (name or "Custom")), None)
+    if not api_key:
+        if existing and existing.get("api_key"):
+            api_key = existing["api_key"]
+        else:
+            raise ValueError("api_key 不能为空")
+    if existing:
+        pid = existing["id"]
+        existing.update({"api_key": api_key, "model": model})
+    else:
+        pid = str(uuid.uuid4())
+        store["providers"].append({
+            "id": pid, "name": name or "Custom", "base_url": base_url,
+            "api_key": api_key, "model": model,
+            "created_at": int(time.time() * 1000),
+        })
     store["current_id"] = pid
     _save_store(store)
     apply_current()
@@ -611,7 +639,16 @@ def _write_codex_config(name, base_url, api_key, model, extra=None):
     existing = ""
     try:
         if toml_path.exists():
-            existing = toml_path.read_text(encoding="utf-8")
+            raw = toml_path.read_bytes()
+            try:
+                existing = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                # GBK etc.: back up original, decode losslessly-ish
+                try:
+                    toml_path.with_suffix(".toml.bak-encoding").write_bytes(raw)
+                except Exception:
+                    pass
+                existing = raw.decode("gb18030", "replace")
     except Exception:
         existing = ""
     _atomic_write(toml_path,
@@ -633,9 +670,24 @@ def apply_current(model_override=None, extra=None):
             port = int(settings.get("proxy_port") or 17591)
         except Exception:
             port = 17591
+        _tok = ""
+        try:
+            _tok = (DATA_DIR / ".codex-portable" / "proxy-token").read_text(
+                encoding="utf-8").strip()
+        except Exception:
+            pass
+        if not _tok:
+            import secrets as _sec
+            _tok = _sec.token_urlsafe(24)
+            try:
+                _tp = DATA_DIR / ".codex-portable" / "proxy-token"
+                _tp.parent.mkdir(parents=True, exist_ok=True)
+                _tp.write_text(_tok, encoding="utf-8")
+            except Exception:
+                pass
         _write_codex_config("Portable Failover",
                             f"http://127.0.0.1:{port}/v1",
-                            "portable-proxy",
+                            _tok,
                             model_override or cur.get("model", ""), extra)
     else:
         _write_codex_config(cur.get("name", "Custom"), cur["base_url"],
@@ -664,8 +716,9 @@ def _toml_escape(s):
     """Escape a string for a TOML double-quoted value. Without this, a
     backslash or quote in a model/provider name or base_url would produce
     invalid TOML and codex would fail to start."""
-    return (str(s).replace("\\", "\\\\").replace('"', '\\"')
-            .replace("\n", "").replace("\r", ""))
+    s = str(s).replace("\\", "\\\\").replace('"', '\\"')
+    return "".join(c if ord(c) >= 0x20 and ord(c) != 0x7f else "\\u%04x" % ord(c)
+                   for c in s)
 
 
 BACKUP_DIR = DATA_DIR / ".backups"
@@ -1066,6 +1119,22 @@ def reset_config():
         _store_path().unlink()
     except Exception:
         pass
+    # clear backups (contain plaintext keys), profiles, settings, quota
+    import shutil as _sh
+    for _d in (DATA_DIR / ".backups",):
+        _sh.rmtree(_d, ignore_errors=True)
+    for _f in ("profiles.json", "settings.json", "quota-cache.json"):
+        try:
+            (DATA_DIR / ".codex-portable" / _f).unlink()
+        except Exception:
+            pass
+    # marker so legacy cc-switch.db is not re-imported after reset
+    try:
+        _mp = DATA_DIR / ".codex-portable" / ".legacy-imported"
+        _mp.parent.mkdir(parents=True, exist_ok=True)
+        _mp.write_text("reset", encoding="utf-8")
+    except Exception:
+        pass
     codex_dir = DATA_DIR / ".codex"
     for f in ("auth.json", "config.toml"):
         try:
@@ -1107,10 +1176,10 @@ def _quota_candidates(base_url):
     host = (parsed.hostname or "").lower()
     origin = f"{parsed.scheme}://{parsed.netloc}"
     urls = []
-    if "openrouter.ai" in host:
+    if host == "openrouter.ai" or host.endswith(".openrouter.ai"):
         urls += ["https://openrouter.ai/api/v1/auth/key",
                  "https://openrouter.ai/api/v1/credits"]
-    if "deepseek.com" in host:
+    if host == "api.deepseek.com":
         urls.append("https://api.deepseek.com/user/balance")
     if "siliconflow" in host:
         urls.append(origin + "/v1/user/info")
@@ -1187,7 +1256,7 @@ def fetch_quota(base_url, api_key):
             continue
         amount, currency = got
         # OpenRouter reports USD; default currency by host when absent.
-        if not currency and "openrouter.ai" in base_url:
+        if not currency and "://openrouter.ai" in base_url:
             currency = "USD"
         if not currency and "deepseek" in base_url:
             currency = "CNY"
@@ -1277,7 +1346,7 @@ def test_key(base_url, api_key, model):
         "authorization": f"Bearer {api_key}",
         "user-agent": "CodexPortable/ConfigCenter",
     })
-    contexts = []
+    contexts = [ssl.create_default_context()]
     try:
         import certifi  # type: ignore
         contexts.append(ssl.create_default_context(cafile=certifi.where()))
@@ -1459,15 +1528,16 @@ class Handler(BaseHTTPRequestHandler):
                 if cat:
                     clean = _sanitize_catalog(cat)
                     if clean:
+                        providers_out = [dict(p) for p in providers_out]
                         by_id = {p["id"]: p for p in providers_out}
                         for cp in clean["providers"]:
                             base = by_id.get(cp["id"])
-                            if base and cp.get("models"):
-                                base = dict(base); base["models"] = cp["models"]
-                                providers_out = [base if p is base else p for p in providers_out]
-                        for cp in clean["providers"]:
-                            if cp["id"] not in by_id:
-                                providers_out = providers_out + [cp]
+                            if base:
+                                if cp.get("models"):
+                                    base["models"] = cp["models"]
+                            else:
+                                providers_out.append(cp)
+                                by_id[cp["id"]] = cp
                 self._json({
                     "catalog_version": (cat or {}).get("version", ""),
                     "catalog_updated_at": (cat or {}).get("updatedAt", ""),
@@ -1505,7 +1575,9 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"ok": False, "error": "Unsupported Media Type"}, 415)
             return
         try:
-            n = min(int(self.headers.get("Content-Length", 0)), 65_536)
+            n = int(self.headers.get("Content-Length", 0) or 0)
+            if n < 0 or n > 2_097_152:
+                self._json({"ok": False, "error": "request too large"}, 413); return
             raw = self.rfile.read(n) if n else b"{}"
             data = json.loads(raw or b"{}")
         except Exception:
@@ -1643,7 +1715,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"ok": True, "removed": removed})
             elif self.path == "/api/reset":
                 removed = reset_config()
-                self._json({"ok": True, "removed": removed})
+                self._json({"ok": True, "removed": removed,
+                            "new_token": SERVER_TOKEN})
             elif self.path == "/api/export":
                 self._json(export_config())
             elif self.path == "/api/shutdown":

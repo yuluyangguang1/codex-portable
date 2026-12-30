@@ -457,7 +457,7 @@ const TAGS=[
 let STATE=null,obSel=null,mSel=null,obTag='all',mTag='all';
 
 /* ── Utils ── */
-function esc(s){const d=document.createElement('div');d.textContent=s;return d.innerHTML}
+function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;')}
 function toast(msg,kind){const t=document.getElementById('toast');t.textContent=msg;t.className='toast show '+(kind||'');setTimeout(()=>t.className='toast',2600)}
 async function api(path,method,body){const tok=(document.querySelector('meta[name="cc-token"]')||{}).content||'';const opt={method:method||'GET',headers:{'Content-Type':'application/json','X-CC-Token':tok}};if(body)opt.body=JSON.stringify(body);const r=await fetch(path,opt);return r.json()}
 
@@ -587,7 +587,7 @@ function obNext(n){
   if(n===2){
     if(!obSel){toast('请先选择供应商','err');return}
     const pl=obPayload();
-    if(!pl.api_key){toast('请填写 API Key','err');return}
+    if(!pl.api_key && !(STATE.current&&STATE.current.base_url===pl.base_url)){toast('请填写 API Key','err');return}
     if(!pl.base_url){toast('请填写 Base URL','err');return}
     /* show summary */
     document.getElementById('ob-summary').innerHTML=
@@ -673,12 +673,12 @@ function populateQuickSwitch() {
   if (!p || !p.models || p.models.length <= 1) { el.style.display = 'none'; return; }
   el.style.display = 'block';
   sel.innerHTML = p.models.map(m => {
-    const em = m.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+    const em = m.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;').replace(/"/g,'&quot;');
     return '<option value="' + em + '">' + em + '</option>';
   }).join('');
 }
 
-function quickSwitchModel() {
+async function quickSwitchModel() {
   const sel = document.getElementById('quickModel');
   if (!sel || !sel.value) return;
   // Update the visible model select
@@ -691,8 +691,7 @@ function quickSwitchModel() {
   // Also update custom input as fallback
   const modelInput = document.getElementById('m-modelcustom');
   if (modelInput) modelInput.value = sel.value;
-  mSave();
-  toast('已切换到 ' + sel.value, 'ok');
+  mSave().then(()=>toast('已切换到 ' + sel.value, 'ok'));
 }
 
 function mPick(p){
@@ -742,7 +741,7 @@ async function mTest(){
 async function mSave(){
   if(!mSel){toast('先选一个供应商','err');return}
   const pl=mPayload();
-  if(!pl.api_key){toast('请填写 API Key','err');return}
+  if(!pl.api_key && !(STATE.current&&STATE.current.base_url===pl.base_url)){toast('请填写 API Key','err');return}
   if(!pl.base_url){toast('请填写 Base URL','err');return}
   const btns=document.querySelectorAll('.panel[data-panel="model"] button');
   btns.forEach(b=>b.disabled=true);
@@ -760,8 +759,8 @@ function renderSavedList(){
     d.innerHTML='<span>'+esc(s.name)+(s.model?' <span style="color:var(--fg-muted)">'+esc(s.model)+'</span>':'')+'</span>'
       +'<span style="display:flex;align-items:center;gap:8px">'
       +'<span class="quota" id="quota-'+esc(s.id)+'" title="剩余额度">额度 …</span>'
-      +'<button class="ghost" style="padding:5px 8px;font-size:10px" title="刷新额度" onclick="loadQuota('+JSON.stringify(s.id)+',true)">↻</button>'
-      +(s.active?'<span class="badge">当前</span>':'<button class="ghost" style="padding:5px 12px;font-size:10px" onclick="activate('+JSON.stringify(s.id)+')">切换</button>')
+      +'<button class="ghost" style="padding:5px 8px;font-size:10px" title="刷新额度" data-id="'+esc(s.id)+'" onclick="loadQuota(this.dataset.id,true)">↻</button>'
+      +(s.active?'<span class="badge">当前</span>':'<button class="ghost" style="padding:5px 12px;font-size:10px" data-id="'+esc(s.id)+'" onclick="activate(this.dataset.id)">切换</button>')
       +'</span>';
     sl.appendChild(d);
     loadQuota(s.id,false);
@@ -802,8 +801,8 @@ function renderFailover(){
     const d=document.createElement('div');d.className='saved-item';
     d.innerHTML='<span>'+(i+1)+'. '+esc(s.name)+(s.model?' <span style="color:var(--fg-muted)">'+esc(s.model)+'</span>':'')+'</span>'
       +'<span style="display:flex;gap:6px">'
-      +'<button class="ghost" style="padding:5px 10px;font-size:10px" '+(i===0?'disabled':'')+' onclick="moveFailover('+JSON.stringify(id)+',-1)">↑</button>'
-      +'<button class="ghost" style="padding:5px 10px;font-size:10px" '+(i===order.length-1?'disabled':'')+' onclick="moveFailover('+JSON.stringify(id)+',1)">↓</button></span>';
+      +'<button class="ghost" style="padding:5px 10px;font-size:10px" '+(i===0?'disabled':'')+' data-id="'+esc(id)+'" onclick="moveFailover(this.dataset.id,-1)">↑</button>'
+      +'<button class="ghost" style="padding:5px 10px;font-size:10px" '+(i===order.length-1?'disabled':'')+' data-id="'+esc(id)+'" onclick="moveFailover(this.dataset.id,1)">↓</button></span>';
     el.appendChild(d);
   });
   if(!order.length)el.innerHTML='<div class="hint">先保存至少一个供应商</div>';
@@ -843,8 +842,8 @@ function renderProfiles(){
     const eff=(p.params&&p.params.model_reasoning_effort)?' · '+p.params.model_reasoning_effort:'';
     d.innerHTML='<span>'+esc(p.name)+' <span style="color:var(--fg-muted)">'+esc(p.provider_name||'')+(p.model?' · '+esc(p.model):'')+esc(eff)+'</span></span>'
       +'<span style="display:flex;gap:6px;align-items:center">'
-      +(p.active?'<span class="badge">当前</span>':'<button class="ghost" style="padding:5px 12px;font-size:10px" onclick="applyProfile('+JSON.stringify(p.id)+')">切换</button>')
-      +'<button class="ghost" style="padding:5px 10px;font-size:10px" onclick="deleteProfile('+JSON.stringify(p.id)+')">删除</button></span>';
+      +(p.active?'<span class="badge">当前</span>':'<button class="ghost" style="padding:5px 12px;font-size:10px" data-id="'+esc(p.id)+'" onclick="applyProfile(this.dataset.id)">切换</button>')
+      +'<button class="ghost" style="padding:5px 10px;font-size:10px" data-id="'+esc(p.id)+'" onclick="deleteProfile(this.dataset.id)">删除</button></span>';
     el.appendChild(d);
   });
   if(!(STATE.profiles||[]).length)el.innerHTML='<div class="hint">还没有预设</div>';

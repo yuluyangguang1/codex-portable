@@ -17,8 +17,10 @@ Usage:
   python3 lib/failover_proxy.py --ensure   # spawn detached if enabled
                                            # and not already running
 """
+import hashlib
 import json
 import os
+import secrets
 import re
 import subprocess
 import sys
@@ -33,7 +35,7 @@ PORTABLE_ROOT = SCRIPT_DIR.parent if SCRIPT_DIR.name == "lib" else SCRIPT_DIR
 DATA_DIR = Path(os.environ.get("CODEX_PORTABLE_DATA") or (PORTABLE_ROOT / "data"))
 DEFAULT_PORT = 17591
 MAX_BODY = 64 * 1024 * 1024
-RETRY_STATUSES = {402, 403, 408, 429, 500, 502, 503, 504, 529}
+RETRY_STATUSES = {400, 401, 402, 403, 404, 408, 429, 500, 502, 503, 504, 529}
 
 
 def _settings_path():
@@ -46,6 +48,33 @@ def _providers_path():
 
 def _pid_path():
     return DATA_DIR / ".codex-portable" / "proxy.pid"
+
+
+def _token_path():
+    return DATA_DIR / ".codex-portable" / "proxy-token"
+
+
+def proxy_token(create=False):
+    try:
+        tok = _token_path().read_text(encoding="utf-8").strip()
+        if tok:
+            return tok
+    except Exception:
+        pass
+    if not create:
+        return ""
+    tok = secrets.token_urlsafe(24)
+    try:
+        _token_path().parent.mkdir(parents=True, exist_ok=True)
+        _token_path().write_text(tok, encoding="utf-8")
+        os.chmod(_token_path(), 0o600)
+    except Exception:
+        pass
+    return tok
+
+
+def _instance_id():
+    return hashlib.sha256(str(DATA_DIR.resolve()).encode()).hexdigest()[:16]
 
 
 def load_settings():
@@ -77,8 +106,12 @@ def ordered_providers():
         return []
     order = load_settings().get("failover_order") or []
     by_id = {p.get("id"): p for p in providers}
-    out = [by_id[i] for i in order if i in by_id]
-    out += [p for p in providers if p not in out]
+    if not order:
+        return providers
+    seen, out = set(), []
+    for i in order:
+        if i in by_id and i not in seen:
+            seen.add(i); out.append(by_id[i])
     return out
 
 # ── Secret masking (experimental, off by default) ───────────────────
@@ -86,6 +119,8 @@ def ordered_providers():
 # key=value style secrets and emails. When enabled, responses are
 # buffered (not streamed) so placeholders can be restored reliably.
 _MASK_PATTERNS = [
+    re.compile(r'(?i)("(?:api[_-]?key|access[_-]?token|secret|password)"\s*:\s*")[^"]{8,}(")'),
+    re.compile(r'\b(?:AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[A-Za-z0-9_\-]{20,})\b'),
     re.compile(r'\b(?:sk-ant-|sk-proj-|sk-|gsk_|xai-|pplx-|hf_|nvapi-|sk-or-)[A-Za-z0-9_\-]{12,}'),
     re.compile(r'\bBearer\s+[A-Za-z0-9_\-\.]{16,}'),
     re.compile(r"(?i)\b(?:api[_-]?key|password|passwd|secret|access[_-]?token)\s*[:=]\s*[^\s\"',}]{8,}"),
@@ -156,10 +191,22 @@ class ProxyHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _authorized(self):
+        host = (self.headers.get("Host") or "").split(":")[0]
+        if host not in ("127.0.0.1", "localhost"):
+            return False
+        tok = proxy_token()
+        if not tok:
+            return False
+        auth = self.headers.get("Authorization") or ""
+        return secrets.compare_digest(auth, "Bearer " + tok)
+
     def do_GET(self):
         if self.path == "/__health":
-            self._send_json(200, {"ok": True,
-                                  "providers": len(ordered_providers())})
+            self._send_json(200, {"ok": True, "instance": _instance_id()})
+            return
+        if not self._authorized():
+            self._send_json(401, {"error": "unauthorized"})
             return
         self._forward(b"")
 
@@ -168,10 +215,13 @@ class ProxyHandler(BaseHTTPRequestHandler):
             n = int(self.headers.get("Content-Length") or 0)
         except Exception:
             n = 0
-        if n > MAX_BODY:
+        if n < 0 or n > MAX_BODY:
             self._send_json(413, {"error": "request too large"})
             return
         body = self.rfile.read(n) if n else b""
+        if not self._authorized():
+            self._send_json(401, {"error": "unauthorized"})
+            return
         self._forward(body)
 
     def _forward(self, body):
@@ -293,7 +343,10 @@ def health_ok(port=None):
     try:
         req = urllib.request.Request(f"http://127.0.0.1:{port}/__health")
         with urllib.request.urlopen(req, timeout=2) as resp:
-            return resp.status == 200
+            if resp.status != 200:
+                return False
+            data = json.loads(resp.read().decode("utf-8", "replace"))
+            return data.get("instance") == _instance_id()
     except Exception:
         return False
 
@@ -305,6 +358,7 @@ def ensure_running():
     if not settings.get("failover_enabled"):
         return False
     port = proxy_port()
+    proxy_token(create=True)
     if health_ok(port):
         return True
     log_path = DATA_DIR / ".codex-portable" / "proxy.log"
@@ -335,6 +389,11 @@ def main():
     if "--ensure" in sys.argv:
         ok = ensure_running()
         print("proxy up" if ok else "proxy not enabled / not up")
+        if not ok and load_settings().get("failover_enabled"):
+            print("[proxy] WARNING: failover enabled but proxy failed "
+                  "to start; codex will not be able to connect",
+                  file=sys.stderr)
+            return 1
         return 0
     port = proxy_port()
     try:

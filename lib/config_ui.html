@@ -359,6 +359,16 @@ code{font-family:var(--font-mono);border:1px solid var(--border);padding:1px 6px
         <div class="desc">点击切换当前生效的供应商（配置保存在便携包内）。余额为供应商接口返回值，查不到的显示「未知」；点 ↻ 手动刷新（缓存 10 分钟）。</div>
         <div class="saved-list" id="saved-list"></div>
       </div>
+      <div class="section" style="border-top:1px solid var(--border);padding-top:20px">
+        <h2>故障自动切换</h2>
+        <div class="desc">开启后 Codex 走本地代理（127.0.0.1:17591）：按下面顺序调用供应商，遇限流/额度不足/5xx 自动切下一个，模型名自动换成该供应商的模型。真实 Key 只存在便携包内，auth.json 里是占位符。关闭即恢复直连当前供应商。</div>
+        <label style="display:flex;align-items:center;gap:8px;cursor:pointer">
+          <input type="checkbox" id="failover-enabled" onchange="saveFailover()" style="width:auto">
+          <span>启用故障自动切换代理</span>
+        </label>
+        <div class="saved-list" id="failover-list" style="margin-top:12px"></div>
+        <div class="msg" id="failover-msg"></div>
+      </div>
     </div>
     <div class="panel" data-panel="ops">
       <div class="section">
@@ -597,6 +607,7 @@ function renderMain(){
   renderTagBar('m-tags',mTag,(id)=>{mTag=id;mFilter()});
   mFilter();
   renderSavedList();
+  renderFailover();
   /* 已配置：自动定位当前生效的供应商，让用户清楚在改哪个 Key */
   const c=STATE.current||{};
   let target=null;
@@ -723,6 +734,48 @@ async function loadQuota(id,refresh){
       el.title=r.quota.known?('来源: '+r.quota.source+(r.quota.cached?'（缓存）':'')):'该供应商未提供余额接口';
     }else{el.textContent='额度 未知'}
   }catch(e){if(el)el.textContent='额度 未知'}
+}
+
+/* ── Failover proxy settings ── */
+function failoverOrder(){
+  const saved=(STATE.saved||[]).map(s=>s.id);
+  const order=((STATE.settings||{}).failover_order||[]).filter(id=>saved.includes(id));
+  saved.forEach(id=>{if(!order.includes(id))order.push(id)});
+  return order;
+}
+function renderFailover(){
+  const cb=document.getElementById('failover-enabled');
+  if(cb)cb.checked=!!(STATE.settings||{}).failover_enabled;
+  const el=document.getElementById('failover-list');if(!el)return;
+  el.innerHTML='';
+  const order=failoverOrder();
+  order.forEach((id,i)=>{
+    const s=(STATE.saved||[]).find(x=>x.id===id);if(!s)return;
+    const d=document.createElement('div');d.className='saved-item';
+    d.innerHTML='<span>'+(i+1)+'. '+esc(s.name)+(s.model?' <span style="color:var(--fg-muted)">'+esc(s.model)+'</span>':'')+'</span>'
+      +'<span style="display:flex;gap:6px">'
+      +'<button class="ghost" style="padding:5px 10px;font-size:10px" '+(i===0?'disabled':'')+' onclick="moveFailover('+JSON.stringify(id)+',-1)">↑</button>'
+      +'<button class="ghost" style="padding:5px 10px;font-size:10px" '+(i===order.length-1?'disabled':'')+' onclick="moveFailover('+JSON.stringify(id)+',1)">↓</button></span>';
+    el.appendChild(d);
+  });
+  if(!order.length)el.innerHTML='<div class="hint">先保存至少一个供应商</div>';
+}
+async function saveFailover(){
+  const enabled=document.getElementById('failover-enabled').checked;
+  const r=await api('/api/settings','POST',{failover_enabled:enabled,failover_order:failoverOrder()});
+  const m=document.getElementById('failover-msg');
+  if(r.ok){STATE.settings=r.settings;m.className='msg ok';
+    m.textContent=enabled?('已启用'+(r.proxy_up?'，代理已启动':'，代理将在启动 Codex 时拉起')):'已关闭，恢复直连当前供应商';}
+  else{m.className='msg err';m.textContent='保存失败: '+(r.error||'')}
+}
+async function moveFailover(id,dir){
+  const order=failoverOrder();const i=order.indexOf(id);const j=i+dir;
+  if(j<0||j>=order.length)return;
+  [order[i],order[j]]=[order[j],order[i]];
+  STATE.settings=STATE.settings||{};STATE.settings.failover_order=order;
+  renderFailover();
+  const r=await api('/api/settings','POST',{failover_order:order});
+  if(r.ok)STATE.settings=r.settings;
 }
 
 async function activate(id){try{const r=await api('/api/activate','POST',{id});if(r.ok){toast('已切换','ok');setTimeout(load,600)}else toast('切换失败: '+(r.error||''),'err')}catch(e){toast('切换失败: '+e,'err')}}

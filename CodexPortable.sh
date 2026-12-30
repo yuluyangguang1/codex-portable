@@ -230,8 +230,17 @@ except: pass
 " 2>/dev/null)
 fi
 
+# 故障切换代理（启用时拉起，退出时清理）
+if PY3=$(resolve_python3) && [ -f "$LIB_DIR/failover_proxy.py" ]; then
+    CODEX_PORTABLE_DATA="$PORTABLE_DATA" "$PY3" "$LIB_DIR/failover_proxy.py" --ensure >/dev/null 2>&1
+fi
+
 "$BIN_DIR/codex" "$@"
 CODEX_EXIT=$?
+if [ -f "$PORTABLE_DATA/.codex-portable/proxy.pid" ]; then
+    kill "$(cat "$PORTABLE_DATA/.codex-portable/proxy.pid" 2>/dev/null)" 2>/dev/null
+    rm -f "$PORTABLE_DATA/.codex-portable/proxy.pid"
+fi
 # 提前清理（不依赖 trap）
 [ -d "$RUN_LOCK" ] && rm -rf "$RUN_LOCK"
 exit $CODEX_EXIT

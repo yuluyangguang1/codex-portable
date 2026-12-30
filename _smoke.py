@@ -81,6 +81,58 @@ q4 = m.fetch_quota("http://127.0.0.1:9/v1", "sk-x")
 check("quota unknown not fabricated", (not q4["known"]) and q4["display"] == "未知", str(q4))
 _mock.shutdown()
 
+# 5c. failover proxy: first provider 429 -> second succeeds, model rewritten
+class _Mock429(_BH):
+    def log_message(self, *a): pass
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        body = b'{"error":{"message":"rate limited"}}'
+        self.send_response(429); self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body))); self.end_headers()
+        self.wfile.write(body)
+class _MockOK(_BH):
+    def log_message(self, *a): pass
+    def do_POST(self):
+        obj = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)))
+        body = json.dumps({"id": "resp_1", "model": obj.get("model"),
+                           "auth": self.headers.get("Authorization")}).encode()
+        self.send_response(200); self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body))); self.end_headers()
+        self.wfile.write(body)
+_m429 = ThreadingHTTPServer(('127.0.0.1', 0), _Mock429)
+_mok = ThreadingHTTPServer(('127.0.0.1', 0), _MockOK)
+threading.Thread(target=_m429.serve_forever, daemon=True).start()
+threading.Thread(target=_mok.serve_forever, daemon=True).start()
+pid_a = m.save_provider("First429", f"http://127.0.0.1:{_m429.server_address[1]}/v1", "sk-first", "model-a")
+pid_b = m.save_provider("SecondOK", f"http://127.0.0.1:{_mok.server_address[1]}/v1", "sk-second", "model-b")
+m.save_settings({"failover_enabled": True, "failover_order": [pid_a, pid_b], "proxy_port": 17594})
+m.apply_current()
+toml_f = (Path(tmp) / ".codex" / "config.toml").read_text()
+auth_f = json.loads((Path(tmp) / ".codex" / "auth.json").read_text())
+check("failover toml points at proxy", "127.0.0.1:17594" in toml_f, toml_f)
+check("failover auth is placeholder", auth_f.get("OPENAI_API_KEY") == "portable-proxy")
+os.environ["CODEX_PORTABLE_DATA"] = tmp
+spec2 = importlib.util.spec_from_file_location('fp', 'lib/failover_proxy.py')
+fp = importlib.util.module_from_spec(spec2); spec2.loader.exec_module(fp)
+fp.DATA_DIR = Path(tmp)
+_proxy = ThreadingHTTPServer(('127.0.0.1', 17594), fp.ProxyHandler)
+threading.Thread(target=_proxy.serve_forever, daemon=True).start()
+time.sleep(0.2)
+_req = urllib.request.Request("http://127.0.0.1:17594/v1/responses",
+    data=json.dumps({"model": "model-a", "input": "hi"}).encode(), method="POST",
+    headers={"Content-Type": "application/json", "Authorization": "Bearer portable-proxy"})
+_resp = json.loads(urllib.request.urlopen(_req, timeout=10).read())
+check("429 failover to second provider", _resp.get("id") == "resp_1", str(_resp))
+check("model rewritten for failover target", _resp.get("model") == "model-b", str(_resp))
+check("real key of second provider used", _resp.get("auth") == "Bearer sk-second")
+_health = json.loads(urllib.request.urlopen("http://127.0.0.1:17594/__health").read())
+check("proxy health", _health.get("ok") is True)
+_proxy.shutdown(); _m429.shutdown(); _mok.shutdown()
+m.save_settings({"failover_enabled": False})
+m.apply_current()
+toml_d = (Path(tmp) / ".codex" / "config.toml").read_text()
+check("failover off restores direct", "17594" not in toml_d, toml_d)
+
 # 6. start server, test endpoints
 srv_mod = m
 from http.server import ThreadingHTTPServer

@@ -480,42 +480,106 @@ def save_provider(name, base_url, api_key, model):
     })
     store["current_id"] = pid
     _save_store(store)
+    apply_current()
+    return pid
 
-    # Also write auth.json + config.toml for codex CLI direct consumption.
-    # Codex reads CODEX_HOME/auth.json for the key and config.toml for
-    # model/provider settings. The launcher sets CODEX_HOME=data/.codex.
+
+# ── Settings (failover proxy etc.) ──────────────────────────────────
+def _settings_path():
+    return DATA_DIR / ".codex-portable" / "settings.json"
+
+
+def load_settings():
+    try:
+        data = json.loads(_settings_path().read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return data
+    except Exception:
+        pass
+    return {}
+
+
+def save_settings(patch):
+    settings = load_settings()
+    settings.update(patch or {})
+    _settings_path().parent.mkdir(parents=True, exist_ok=True)
+    _atomic_write(_settings_path(),
+                  json.dumps(settings, ensure_ascii=False, indent=2))
+    return settings
+
+
+def _write_codex_config(name, base_url, api_key, model, extra=None):
+    """Write auth.json + config.toml for codex CLI consumption.
+    Codex reads CODEX_HOME/auth.json for the key and config.toml for
+    model/provider settings. The launcher sets CODEX_HOME=data/.codex."""
     codex_dir = DATA_DIR / ".codex"
     codex_dir.mkdir(parents=True, exist_ok=True)
-    auth = {"OPENAI_API_KEY": api_key}
     _atomic_write(codex_dir / "auth.json",
-                  json.dumps(auth, ensure_ascii=False, indent=2))
-    # Always write config.toml completely (overwrite) to prevent stale
-    # provider config from a previous save lingering in the file.
+                  json.dumps({"OPENAI_API_KEY": api_key},
+                             ensure_ascii=False, indent=2))
     toml_lines = []
-    
     if base_url != "https://api.openai.com/v1":
-        # Codex v0.136+ supports wire_api = "responses" (OpenAI native)
-        # and "chat" (OpenAI-compatible, for third-party providers).
-        # Use "chat" for non-OpenAI providers that don't support /v1/responses.
+        # Codex v0.140+ only supports wire_api = "responses".
         toml_lines.append('model_provider = "custom"')
         toml_lines.append(f'model = "{_toml_escape(model or "gpt-5.6-sol")}"')
+        if extra and extra.get("model_reasoning_effort"):
+            toml_lines.append(
+                f'model_reasoning_effort = "{_toml_escape(extra["model_reasoning_effort"])}"')
         toml_lines.append("")
         toml_lines.append("[model_providers.custom]")
         toml_lines.append(f'name = "{_toml_escape(name or "Custom")}"')
         toml_lines.append(f'base_url = "{_toml_escape(base_url)}"')
-        # Codex v0.140+ ONLY supports wire_api = "responses"
-        # For providers that don't support Responses API natively,
-        # they need a proxy layer (like OpenCodex) to convert.
-        # All providers use wire_api = "responses" here.
         toml_lines.append('wire_api = "responses"')
         toml_lines.append('env_key = "OPENAI_API_KEY"')
     elif model:
         toml_lines.append(f'model = "{_toml_escape(model)}"')
-    # If neither custom provider nor custom model, write empty config
-    # to clear any stale config.toml from a previous provider.
-    _atomic_write(codex_dir / "config.toml", "\n".join(toml_lines) + ("\n" if toml_lines else ""))
+        if extra and extra.get("model_reasoning_effort"):
+            toml_lines.append(
+                f'model_reasoning_effort = "{_toml_escape(extra["model_reasoning_effort"])}"')
+    _atomic_write(codex_dir / "config.toml",
+                  "\n".join(toml_lines) + ("\n" if toml_lines else ""))
 
-    return pid
+
+def apply_current(model_override=None, extra=None):
+    """Apply the current provider to auth.json/config.toml. When the
+    failover proxy is enabled, codex points at the local proxy and
+    auth.json holds only a placeholder (real keys stay in
+    providers.json, used by the proxy)."""
+    cur = read_current()
+    if not cur:
+        return False
+    settings = load_settings()
+    order = settings.get("failover_order") or []
+    if settings.get("failover_enabled") and order:
+        try:
+            port = int(settings.get("proxy_port") or 17591)
+        except Exception:
+            port = 17591
+        _write_codex_config("Portable Failover",
+                            f"http://127.0.0.1:{port}/v1",
+                            "portable-proxy",
+                            model_override or cur.get("model", ""), extra)
+    else:
+        _write_codex_config(cur.get("name", "Custom"), cur["base_url"],
+                            cur["api_key"],
+                            model_override or cur.get("model", ""), extra)
+    return True
+
+
+def ensure_proxy():
+    """Spawn the failover proxy detached (it must outlive the config
+    center, which exits before codex starts)."""
+    settings = load_settings()
+    if not settings.get("failover_enabled"):
+        return False
+    try:
+        sys.path.insert(0, str(SCRIPT_DIR))
+        os.environ["CODEX_PORTABLE_DATA"] = str(DATA_DIR)
+        import failover_proxy
+        failover_proxy.DATA_DIR = DATA_DIR
+        return failover_proxy.ensure_running()
+    except Exception:
+        return False
 
 
 def _toml_escape(s):
@@ -628,9 +692,7 @@ def activate_provider(pid):
         if prov.get("id") == pid:
             store["current_id"] = pid
             _save_store(store)
-            # Re-apply to auth.json + config.toml
-            save_provider(prov["name"], prov["base_url"],
-                          prov["api_key"], prov.get("model", ""))
+            apply_current()
             return
     raise ValueError("provider not found")
 
@@ -1219,6 +1281,7 @@ class Handler(BaseHTTPRequestHandler):
                     "providers_catalog": providers_out,
                     "current": cur,
                     "saved": list_providers(),
+                    "settings": load_settings(),
                     "has_config": cur is not None,
                 })
             elif self.path == "/api/heartbeat":
@@ -1324,6 +1387,18 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     ok, msg = test_key(_url, data.get("api_key", ""), data.get("model", ""))
                     self._json({"ok": ok, "message": msg})
+            elif self.path == "/api/settings":
+                patch = {}
+                if "failover_enabled" in data:
+                    patch["failover_enabled"] = bool(data["failover_enabled"])
+                if isinstance(data.get("failover_order"), list):
+                    patch["failover_order"] = [str(x) for x in data["failover_order"]][:50]
+                if "masking_enabled" in data:
+                    patch["masking_enabled"] = bool(data["masking_enabled"])
+                settings = save_settings(patch)
+                apply_current()
+                proxy_up = ensure_proxy() if settings.get("failover_enabled") else False
+                self._json({"ok": True, "settings": settings, "proxy_up": proxy_up})
             elif self.path == "/api/quota":
                 q = provider_quota(data.get("id", ""),
                                    refresh=bool(data.get("refresh")))

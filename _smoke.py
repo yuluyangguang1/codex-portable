@@ -149,6 +149,32 @@ lm2 = m.fetch_live_models("http://127.0.0.1:9/v1", "sk-x", ["tpl-1"])
 check("live models fallback to template", lm2["source"] == "template" and lm2["models"] == ["tpl-1"], str(lm2))
 _mm.shutdown()
 
+# 5e. config.toml merge preserves user comments / order / other sections
+_toml_path = Path(tmp) / ".codex" / "config.toml"
+_toml_path.write_text(
+    '# my precious comment\nmodel = "old-model"\n'
+    'approval_policy = "on-request"  # keep me\n\n'
+    '[sandbox_workspace_write]\nnetwork_access = true\n\n'
+    '[model_providers.custom]\n# custom note\nname = "Old"\n'
+    'base_url = "https://old.example/v1"\nwire_api = "responses"\n'
+    'env_key = "OPENAI_API_KEY"\n', encoding="utf-8")
+m.save_provider("NewProv", "https://new.example/v1", "sk-new", "new-model")
+_t = _toml_path.read_text()
+check("toml comment preserved", "# my precious comment" in _t, _t)
+check("toml unrelated key preserved", 'approval_policy = "on-request"' in _t)
+check("toml unrelated section preserved", "network_access = true" in _t)
+check("toml custom comment preserved", "# custom note" in _t)
+check("toml model updated", 'model = "new-model"' in _t and "old-model" not in _t)
+check("toml base_url updated", "https://new.example/v1" in _t and "old.example" not in _t)
+try:
+    import tomllib
+    tomllib.loads(_t); check("merged toml parses", True)
+except ImportError:
+    check("merged toml parses (skipped)", True)
+except Exception as e:
+    check("merged toml parses", False, str(e))
+check("toml backup created", any((Path(tmp)/".backups").glob("config.toml.*")))
+
 # 6. start server, test endpoints
 srv_mod = m
 from http.server import ThreadingHTTPServer

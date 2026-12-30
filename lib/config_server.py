@@ -508,36 +508,114 @@ def save_settings(patch):
     return settings
 
 
+def _merge_config_toml(existing, name, base_url, model, extra=None):
+    """Merge managed keys into an existing config.toml, preserving the
+    user's comments, key order and unrelated sections (magpie-style).
+    Only model / model_provider / model_reasoning_effort and the
+    [model_providers.custom] block are managed."""
+    is_custom = base_url != "https://api.openai.com/v1"
+    top_updates = {}
+    if is_custom:
+        top_updates["model_provider"] = '"custom"'
+        top_updates["model"] = f'"{_toml_escape(model or "gpt-5.6-sol")}"'
+    elif model:
+        top_updates["model"] = f'"{_toml_escape(model)}"'
+    if extra and extra.get("model_reasoning_effort"):
+        top_updates["model_reasoning_effort"] = \
+            f'"{_toml_escape(extra["model_reasoning_effort"])}"'
+    custom_updates = {}
+    if is_custom:
+        custom_updates = {
+            "name": f'"{_toml_escape(name or "Custom")}"',
+            "base_url": f'"{_toml_escape(base_url)}"',
+            "wire_api": '"responses"',
+            "env_key": '"OPENAI_API_KEY"',
+        }
+    lines = (existing or "").splitlines()
+    out = []
+    section = None            # None = top level
+    seen_top = set()
+    seen_custom = set()
+    custom_header_idx = None  # index in out where custom section starts
+    skipping_custom = False   # dropping stale custom block (OpenAI direct)
+
+    def flush_missing_top():
+        for k, v in top_updates.items():
+            if k not in seen_top:
+                out.append(f"{k} = {v}")
+                seen_top.add(k)
+
+    for line in lines:
+        header = re.match(r'^\s*\[([^\]]+)\]\s*(#.*)?$', line)
+        if header:
+            if section is None:
+                flush_missing_top()
+            section = header.group(1).strip()
+            skipping_custom = (section == "model_providers.custom"
+                               and not is_custom)
+            if skipping_custom:
+                continue
+            if section == "model_providers.custom":
+                custom_header_idx = len(out)
+            out.append(line)
+            continue
+        if skipping_custom:
+            # Drop managed keys of the stale block; keep user comments
+            # by moving them out as plain comments.
+            if line.strip().startswith("#"):
+                out.append(line)
+            continue
+        key_m = re.match(r'^(\s*)([A-Za-z0-9_-]+)\s*=', line)
+        if key_m:
+            key = key_m.group(2)
+            if section is None and key in top_updates:
+                out.append(f"{key} = {top_updates[key]}")
+                seen_top.add(key)
+                continue
+            if section is None and key == "model_provider" and not is_custom:
+                continue  # stale pointer to custom provider
+            if section == "model_providers.custom" and key in custom_updates:
+                out.append(f"{key} = {custom_updates[key]}")
+                seen_custom.add(key)
+                continue
+        out.append(line)
+    if section is None:
+        flush_missing_top()
+    if is_custom:
+        missing = [k for k in custom_updates if k not in seen_custom]
+        if custom_header_idx is None:
+            if out and out[-1].strip():
+                out.append("")
+            out.append("[model_providers.custom]")
+            for k in missing:
+                out.append(f"{k} = {custom_updates[k]}")
+        elif missing:
+            # Insert missing keys right after the section header.
+            insert_at = custom_header_idx + 1
+            for k in reversed(missing):
+                out.insert(insert_at, f"{k} = {custom_updates[k]}")
+    text = "\n".join(out).strip("\n")
+    return text + "\n" if text else ""
+
+
 def _write_codex_config(name, base_url, api_key, model, extra=None):
     """Write auth.json + config.toml for codex CLI consumption.
-    Codex reads CODEX_HOME/auth.json for the key and config.toml for
-    model/provider settings. The launcher sets CODEX_HOME=data/.codex."""
+    config.toml is merged (comments/order preserved), backed up and
+    replaced atomically via _atomic_write (tmp + fsync + rename)."""
     codex_dir = DATA_DIR / ".codex"
     codex_dir.mkdir(parents=True, exist_ok=True)
     _atomic_write(codex_dir / "auth.json",
                   json.dumps({"OPENAI_API_KEY": api_key},
                              ensure_ascii=False, indent=2))
-    toml_lines = []
-    if base_url != "https://api.openai.com/v1":
-        # Codex v0.140+ only supports wire_api = "responses".
-        toml_lines.append('model_provider = "custom"')
-        toml_lines.append(f'model = "{_toml_escape(model or "gpt-5.6-sol")}"')
-        if extra and extra.get("model_reasoning_effort"):
-            toml_lines.append(
-                f'model_reasoning_effort = "{_toml_escape(extra["model_reasoning_effort"])}"')
-        toml_lines.append("")
-        toml_lines.append("[model_providers.custom]")
-        toml_lines.append(f'name = "{_toml_escape(name or "Custom")}"')
-        toml_lines.append(f'base_url = "{_toml_escape(base_url)}"')
-        toml_lines.append('wire_api = "responses"')
-        toml_lines.append('env_key = "OPENAI_API_KEY"')
-    elif model:
-        toml_lines.append(f'model = "{_toml_escape(model)}"')
-        if extra and extra.get("model_reasoning_effort"):
-            toml_lines.append(
-                f'model_reasoning_effort = "{_toml_escape(extra["model_reasoning_effort"])}"')
-    _atomic_write(codex_dir / "config.toml",
-                  "\n".join(toml_lines) + ("\n" if toml_lines else ""))
+    toml_path = codex_dir / "config.toml"
+    existing = ""
+    try:
+        if toml_path.exists():
+            existing = toml_path.read_text(encoding="utf-8")
+    except Exception:
+        existing = ""
+    _atomic_write(toml_path,
+                  _merge_config_toml(existing, name, base_url, model, extra))
 
 
 def apply_current(model_override=None, extra=None):

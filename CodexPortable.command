@@ -309,7 +309,7 @@ fi
 
 # 故障切换代理（启用时拉起，退出时清理）
 if PY3=$(resolve_python3) && [ -f "$LIB_DIR/failover_proxy.py" ]; then
-    CODEX_PORTABLE_DATA="$PORTABLE_DATA" "$PY3" "$LIB_DIR/failover_proxy.py" --ensure >/dev/null 2>&1
+    CODEX_PORTABLE_DATA="$PORTABLE_DATA" "$PY3" "$LIB_DIR/failover_proxy.py" --ensure || echo "[警告] 故障切换代理启动失败，Codex 可能无法连接，请在配置中心关闭故障切换或检查端口占用" >&2
 fi
 
 "$BIN_DIR/codex" "$@"

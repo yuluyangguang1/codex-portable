@@ -175,6 +175,18 @@ except Exception as e:
     check("merged toml parses", False, str(e))
 check("toml backup created", any((Path(tmp)/".backups").glob("config.toml.*")))
 
+# 5f. profiles: save + apply switches provider/model/effort
+_prof = m.save_profile("省钱", pid_a, "cheap-model", {"model_reasoning_effort": "low"})
+check("profile saved to profiles.json",
+      (Path(tmp)/".codex-portable"/"profiles.json").exists())
+m.apply_profile(_prof["id"])
+_t2 = (Path(tmp) / ".codex" / "config.toml").read_text()
+check("profile apply writes model", 'model = "cheap-model"' in _t2, _t2)
+check("profile apply writes effort", 'model_reasoning_effort = "low"' in _t2)
+check("profile listed active",
+      any(p["active"] and p["name"] == "省钱" for p in m.list_profiles()))
+check("profile delete", m.delete_profile(_prof["id"]) == 1)
+
 # 6. start server, test endpoints
 srv_mod = m
 from http.server import ThreadingHTTPServer

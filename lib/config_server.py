@@ -776,6 +776,91 @@ def activate_provider(pid):
 
 
 # ═══════════════════════════════════════════════════════════════
+#  Profiles (magpie-inspired): named provider+model+params presets
+#  stored in data/.codex-portable/profiles.json
+# ═══════════════════════════════════════════════════════════════
+def _profiles_path():
+    return DATA_DIR / ".codex-portable" / "profiles.json"
+
+
+def _load_profiles():
+    try:
+        data = json.loads(_profiles_path().read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("profiles"), list):
+            return data
+    except Exception:
+        pass
+    return {"version": 1, "current_id": None, "profiles": []}
+
+
+def _save_profiles(data):
+    _profiles_path().parent.mkdir(parents=True, exist_ok=True)
+    _atomic_write(_profiles_path(),
+                  json.dumps(data, ensure_ascii=False, indent=2))
+
+
+def list_profiles():
+    data = _load_profiles()
+    store = _load_store()
+    names = {p["id"]: p["name"] for p in store["providers"]}
+    out = []
+    for prof in data["profiles"]:
+        out.append({**prof,
+                    "provider_name": names.get(prof.get("provider_id"), "(已删除)"),
+                    "active": prof.get("id") == data.get("current_id")})
+    return out
+
+
+def save_profile(name, provider_id, model="", params=None):
+    name = (name or "").strip()[:60]
+    if not name:
+        raise ValueError("profile 名称不能为空")
+    store = _load_store()
+    if not any(p["id"] == provider_id for p in store["providers"]):
+        raise ValueError("provider not found")
+    params = params if isinstance(params, dict) else {}
+    clean_params = {}
+    effort = str(params.get("model_reasoning_effort") or "").strip()
+    if effort in ("minimal", "low", "medium", "high", "xhigh"):
+        clean_params["model_reasoning_effort"] = effort
+    data = _load_profiles()
+    prof = {"id": str(uuid.uuid4()), "name": name,
+            "provider_id": provider_id, "model": (model or "").strip(),
+            "params": clean_params, "created_at": int(time.time() * 1000)}
+    data["profiles"] = [p for p in data["profiles"] if p.get("name") != name]
+    data["profiles"].append(prof)
+    _save_profiles(data)
+    return prof
+
+
+def apply_profile(profile_id):
+    data = _load_profiles()
+    prof = next((p for p in data["profiles"] if p.get("id") == profile_id), None)
+    if not prof:
+        raise ValueError("profile not found")
+    store = _load_store()
+    if not any(p["id"] == prof["provider_id"] for p in store["providers"]):
+        raise ValueError("profile 的供应商已被删除")
+    store["current_id"] = prof["provider_id"]
+    _save_store(store)
+    data["current_id"] = profile_id
+    _save_profiles(data)
+    apply_current(model_override=prof.get("model") or None,
+                  extra=prof.get("params") or {})
+    return prof
+
+
+def delete_profile(profile_id):
+    data = _load_profiles()
+    before = len(data["profiles"])
+    data["profiles"] = [p for p in data["profiles"] if p.get("id") != profile_id]
+    if data.get("current_id") == profile_id:
+        data["current_id"] = None
+    _save_profiles(data)
+    return before - len(data["profiles"])
+
+
+# ═══════════════════════════════════════════════════════════════
 #  Maintenance features (batch 1): export / import / view / logs /
 #  diagnose / unbind
 # ═══════════════════════════════════════════════════════════════
@@ -1390,6 +1475,7 @@ class Handler(BaseHTTPRequestHandler):
                     "current": cur,
                     "saved": list_providers(),
                     "settings": load_settings(),
+                    "profiles": list_profiles(),
                     "has_config": cur is not None,
                 })
             elif self.path == "/api/heartbeat":
@@ -1495,6 +1581,21 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     ok, msg = test_key(_url, data.get("api_key", ""), data.get("model", ""))
                     self._json({"ok": ok, "message": msg})
+            elif self.path == "/api/profiles/save":
+                prof = save_profile(data.get("name", ""),
+                                    data.get("provider_id", ""),
+                                    data.get("model", ""),
+                                    data.get("params") or {})
+                self._json({"ok": True, "profile": prof,
+                            "profiles": list_profiles()})
+            elif self.path == "/api/profiles/apply":
+                prof = apply_profile(data.get("id", ""))
+                self._json({"ok": True, "profile": prof,
+                            "profiles": list_profiles()})
+            elif self.path == "/api/profiles/delete":
+                removed = delete_profile(data.get("id", ""))
+                self._json({"ok": True, "removed": removed,
+                            "profiles": list_profiles()})
             elif self.path == "/api/models/live":
                 # Saved provider id → use stored key; otherwise use the
                 # base_url/api_key the user just typed (CSRF-protected,

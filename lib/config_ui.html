@@ -373,6 +373,22 @@ code{font-family:var(--font-mono);border:1px solid var(--border);padding:1px 6px
         <div class="saved-list" id="failover-list" style="margin-top:12px"></div>
         <div class="msg" id="failover-msg"></div>
       </div>
+      <div class="section" style="border-top:1px solid var(--border);padding-top:20px">
+        <h2>Profiles</h2>
+        <div class="desc">把「供应商 + 模型 + 推理强度」存成命名预设（如省钱 / 主力），一键切换。存在便携包 data/.codex-portable/profiles.json。</div>
+        <div class="saved-list" id="profile-list"></div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px">
+          <input id="profile-name" placeholder="预设名，如 省钱" style="flex:1;min-width:120px">
+          <select id="profile-provider" style="flex:1;min-width:140px"></select>
+          <input id="profile-model" placeholder="模型（可选）" style="flex:1;min-width:120px">
+          <select id="profile-effort">
+            <option value="">推理强度默认</option><option>minimal</option><option>low</option>
+            <option>medium</option><option>high</option><option>xhigh</option>
+          </select>
+          <button onclick="saveProfile()">保存预设</button>
+        </div>
+        <div class="msg" id="profile-msg"></div>
+      </div>
     </div>
     <div class="panel" data-panel="ops">
       <div class="section">
@@ -612,6 +628,7 @@ function renderMain(){
   mFilter();
   renderSavedList();
   renderFailover();
+  renderProfiles();
   /* 已配置：自动定位当前生效的供应商，让用户清楚在改哪个 Key */
   const c=STATE.current||{};
   let target=null;
@@ -801,6 +818,46 @@ async function moveFailover(id,dir){
   renderFailover();
   const r=await api('/api/settings','POST',{failover_order:order});
   if(r.ok)STATE.settings=r.settings;
+}
+
+/* ── Profiles ── */
+function renderProfiles(){
+  const el=document.getElementById('profile-list');if(!el)return;
+  el.innerHTML='';
+  (STATE.profiles||[]).forEach(p=>{
+    const d=document.createElement('div');d.className='saved-item';
+    const eff=(p.params&&p.params.model_reasoning_effort)?' · '+p.params.model_reasoning_effort:'';
+    d.innerHTML='<span>'+esc(p.name)+' <span style="color:var(--fg-muted)">'+esc(p.provider_name||'')+(p.model?' · '+esc(p.model):'')+esc(eff)+'</span></span>'
+      +'<span style="display:flex;gap:6px;align-items:center">'
+      +(p.active?'<span class="badge">当前</span>':'<button class="ghost" style="padding:5px 12px;font-size:10px" onclick="applyProfile('+JSON.stringify(p.id)+')">切换</button>')
+      +'<button class="ghost" style="padding:5px 10px;font-size:10px" onclick="deleteProfile('+JSON.stringify(p.id)+')">删除</button></span>';
+    el.appendChild(d);
+  });
+  if(!(STATE.profiles||[]).length)el.innerHTML='<div class="hint">还没有预设</div>';
+  const sel=document.getElementById('profile-provider');
+  if(sel){sel.innerHTML='';(STATE.saved||[]).forEach(s=>{
+    const o=document.createElement('option');o.value=s.id;o.textContent=s.name+(s.model?' · '+s.model:'');sel.appendChild(o);});}
+}
+async function saveProfile(){
+  const name=document.getElementById('profile-name').value.trim();
+  const provider_id=document.getElementById('profile-provider').value;
+  const model=document.getElementById('profile-model').value.trim();
+  const effort=document.getElementById('profile-effort').value;
+  const m=document.getElementById('profile-msg');
+  if(!name||!provider_id){m.className='msg err';m.textContent='填预设名并选供应商';return}
+  const r=await api('/api/profiles/save','POST',{name,provider_id,model,
+    params:effort?{model_reasoning_effort:effort}:{}});
+  if(r.ok){STATE.profiles=r.profiles;renderProfiles();m.className='msg ok';m.textContent='已保存预设 '+name;}
+  else{m.className='msg err';m.textContent='保存失败: '+(r.error||'')}
+}
+async function applyProfile(id){
+  const r=await api('/api/profiles/apply','POST',{id});
+  if(r.ok){toast('已切换预设','ok');setTimeout(load,600)}
+  else toast('切换失败: '+(r.error||''),'err');
+}
+async function deleteProfile(id){
+  const r=await api('/api/profiles/delete','POST',{id});
+  if(r.ok){STATE.profiles=r.profiles;renderProfiles();}
 }
 
 async function activate(id){try{const r=await api('/api/activate','POST',{id});if(r.ok){toast('已切换','ok');setTimeout(load,600)}else toast('切换失败: '+(r.error||''),'err')}catch(e){toast('切换失败: '+e,'err')}}

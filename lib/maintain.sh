@@ -48,24 +48,20 @@ do_config_center() {
 
 do_show_config() {
     local data_dir="$1"
-    local db="$data_dir/.cc-switch/cc-switch.db"
+    local db="$data_dir/.codex-portable/providers.json"
     if [ ! -f "$db" ]; then
         echo "  [!] 未找到配置文件"
         return
     fi
     if command -v python3 &>/dev/null; then
         DB_PATH="$db" python3 -c "
-import sqlite3, json, os
-db = sqlite3.connect(os.environ['DB_PATH'])
-row = db.execute('SELECT settings_config FROM providers WHERE is_current=1 LIMIT 1').fetchone()
-db.close()
-if row:
-    cfg = json.loads(row[0])
-    env = cfg.get('env', {})
-    url = env.get('ANTHROPIC_BASE_URL', '') or env.get('OPENAI_BASE_URL', '')
-    key = (env.get('ANTHROPIC_AUTH_TOKEN', '') or env.get('ANTHROPIC_API_KEY', '')
-           or env.get('OPENAI_API_KEY', ''))
-    model = env.get('ANTHROPIC_MODEL', '') or env.get('OPENAI_MODEL', '')
+import json, os
+store = json.load(open(os.environ['DB_PATH']))
+cur = next((x for x in store.get('providers', []) if x.get('id') == store.get('current_id')), None)
+if cur:
+    url = cur.get('base_url', '')
+    key = cur.get('api_key', '')
+    model = cur.get('model', '')
     print(f'  Base URL: {url}')
     print(f'  API Key:  {key[:8]}...{key[-4:]}' if len(key) > 12 else f'  API Key:  [set]')
     print(f'  Model:    {model}')
@@ -79,9 +75,9 @@ else:
 
 do_export_config() {
     local data_dir="$1"
-    local db="$data_dir/.cc-switch/cc-switch.db"
+    local db="$data_dir/.codex-portable/providers.json"
     local ts=$(date +%Y%m%d_%H%M%S)
-    local backup="$data_dir/config-backup-${ts}.db"
+    local backup="$data_dir/config-backup-${ts}.json"
     if [ -f "$db" ]; then
         cp "$db" "$backup"
         echo "  [ok] 配置已导出: $backup"
@@ -108,17 +104,9 @@ do_diagnose() {
         echo "  [FAIL] $app_name 二进制文件缺失"
     fi
 
-    # cc-switch
-    local ccswitch="$bin_dir/cc-switch"
-    [ "$(uname -s)" = "MINGW"* ] && ccswitch="${ccswitch}.exe"
-    if [ -f "$ccswitch" ]; then
-        echo "  [ok] cc-switch 存在"
-    else
-        echo "  [WARN] cc-switch 缺失"
-    fi
 
     # Config
-    local db="$data_dir/.cc-switch/cc-switch.db"
+    local db="$data_dir/.codex-portable/providers.json"
     if [ -f "$db" ]; then
         local sz=$(wc -c < "$db" 2>/dev/null | tr -d ' ')
         echo "  [ok] 配置文件存在 (${sz} bytes)"
@@ -174,7 +162,7 @@ do_system_info() {
         echo "  Python:   $(python3 --version 2>&1)"
     fi
 
-    local db="$data_dir/.cc-switch/cc-switch.db"
+    local db="$data_dir/.codex-portable/providers.json"
     if [ -f "$db" ]; then
         echo "  Config:   $db"
     fi
@@ -189,7 +177,7 @@ do_kill_residual() {
     echo "  扫描残留进程..."
     local FOUND=0
 
-    for pattern in "config_server.py" "cc-switch"; do
+    for pattern in "config_server.py"; do
         local PIDS=$(pgrep -f "$pattern" 2>/dev/null || true)
         if [ -n "$PIDS" ]; then
             for PID in $PIDS; do
@@ -207,7 +195,7 @@ do_kill_residual() {
 
     read -p "  确认终止以上进程? (y/N): " CONFIRM
     if [ "$CONFIRM" = "y" ] || [ "$CONFIRM" = "Y" ]; then
-        for pattern in "config_server.py" "cc-switch"; do
+        for pattern in "config_server.py"; do
             pgrep -f "$pattern" 2>/dev/null | xargs kill 2>/dev/null
         done
         echo "  [ok] 已清理"
@@ -226,7 +214,7 @@ do_factory_reset() {
     echo "  备份完成。是否继续重置？(y/N)"
     read -r confirm
     if [ "$confirm" = "y" ] || [ "$confirm" = "Y" ]; then
-        rm -rf "$data_dir/.cc-switch" "$data_dir/.codex" "$data_dir/.claude" 2>/dev/null
+        rm -rf "$data_dir/.codex-portable" "$data_dir/.cc-switch" "$data_dir/.codex" "$data_dir/.claude" 2>/dev/null
         echo "  [ok] 数据已重置。备份在: $backup"
     else
         echo "  已取消。备份保留: $backup"

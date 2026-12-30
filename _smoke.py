@@ -133,6 +133,22 @@ m.apply_current()
 toml_d = (Path(tmp) / ".codex" / "config.toml").read_text()
 check("failover off restores direct", "17594" not in toml_d, toml_d)
 
+# 5d. live model list: mock /v1/models, fallback on failure
+class _MockModels(_BH):
+    def log_message(self, *a): pass
+    def do_GET(self):
+        body = json.dumps({"data": [{"id": "live-model-2"}, {"id": "live-model-1"}]}).encode()
+        self.send_response(200); self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body))); self.end_headers()
+        self.wfile.write(body)
+_mm = ThreadingHTTPServer(('127.0.0.1', 0), _MockModels)
+threading.Thread(target=_mm.serve_forever, daemon=True).start()
+lm = m.fetch_live_models(f"http://127.0.0.1:{_mm.server_address[1]}/v1", "sk-x", ["tpl-1"])
+check("live models fetched", lm["source"] == "live" and lm["models"] == ["live-model-1", "live-model-2"], str(lm))
+lm2 = m.fetch_live_models("http://127.0.0.1:9/v1", "sk-x", ["tpl-1"])
+check("live models fallback to template", lm2["source"] == "template" and lm2["models"] == ["tpl-1"], str(lm2))
+_mm.shutdown()
+
 # 6. start server, test endpoints
 srv_mod = m
 from http.server import ThreadingHTTPServer

@@ -349,6 +349,10 @@ code{font-family:var(--font-mono);border:1px solid var(--border);padding:1px 6px
         <label>模型 (可选)</label>
         <select id="m-model"></select>
         <input id="m-modelcustom" placeholder="或手填模型名" style="display:none;margin-top:8px">
+        <div style="display:flex;align-items:center;gap:10px;margin-top:8px">
+          <button class="ghost" style="padding:6px 12px;font-size:11px" onclick="mLiveModels()">从供应商实时拉取模型</button>
+          <span id="m-model-source" style="font-family:var(--font-mono);font-size:11px;color:var(--fg-muted)">当前列表来源：内置模板</span>
+        </div>
         <div class="msg" id="m-msg"></div>
         <div class="btns"><button class="ghost" onclick="mTest()">测试连接</button><button onclick="mSave()">保存配置</button></div>
       </div>
@@ -684,6 +688,27 @@ function mPayload(){
   const isC=p.custom||!p.base_url;
   const model=(document.getElementById('m-model').style.display==='none')?document.getElementById('m-modelcustom').value:document.getElementById('m-model').value;
   return{name:p.name,base_url:isC?document.getElementById('m-url').value:p.base_url,api_key:document.getElementById('m-key').value,model:model};
+}
+
+async function mLiveModels(){
+  if(!mSel){toast('先选一个供应商','err');return}
+  const p=STATE.providers_catalog.find(x=>x.id===mSel);
+  const pl=mPayload();
+  const src=document.getElementById('m-model-source');
+  src.textContent='正在从供应商拉取…';
+  const r=await api('/api/models/live','POST',{base_url:pl.base_url,api_key:pl.api_key,fallback:(p&&p.models)||[]});
+  if(r.ok&&Array.isArray(r.models)&&r.models.length){
+    const sel=document.getElementById('m-model');
+    const cur=sel.value;
+    sel.innerHTML='';
+    const def=document.createElement('option');def.value='';def.textContent='（默认）';sel.appendChild(def);
+    r.models.forEach(m=>{const o=document.createElement('option');o.value=m;o.textContent=m;sel.appendChild(o)});
+    sel.style.display='block';document.getElementById('m-modelcustom').style.display='none';
+    if(r.models.includes(cur))sel.value=cur;
+    src.textContent=r.source==='live'?('当前列表来源：供应商实时返回（'+r.models.length+' 个）'):('实时拉取失败，已回退内置模板'+(r.error?'：'+r.error:''));
+  }else{
+    src.textContent='拉取失败，继续使用内置模板'+((r&&r.error)?'：'+r.error:'');
+  }
 }
 
 async function mTest(){

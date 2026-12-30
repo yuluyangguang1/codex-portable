@@ -1067,6 +1067,36 @@ def provider_quota(provider_id, refresh=False):
 
 
 # ═══════════════════════════════════════════════════════════════
+#  Live model list (magpie-inspired): ask the provider itself
+# ═══════════════════════════════════════════════════════════════
+def fetch_live_models(base_url, api_key, fallback=None):
+    """GET {base_url}/models with the user's key. On any failure fall
+    back to the built-in template list and say so (source field)."""
+    base_url = (base_url or "").strip().rstrip("/")
+    api_key = (api_key or "").strip()
+    fallback = [str(x) for x in (fallback or []) if str(x).strip()][:1000]
+    if not base_url:
+        return {"models": fallback, "source": "template", "error": "缺少 base_url"}
+    try:
+        payload = _http_get_json(base_url + "/models", api_key, timeout=12)
+        items = payload.get("data") if isinstance(payload, dict) else None
+        models = []
+        if isinstance(items, list):
+            for item in items:
+                mid = item.get("id") if isinstance(item, dict) else item
+                if isinstance(mid, str) and mid.strip():
+                    models.append(mid.strip()[:200])
+        models = sorted(dict.fromkeys(models))[:1000]
+        if models:
+            return {"models": models, "source": "live", "error": ""}
+        return {"models": fallback, "source": "template",
+                "error": "供应商返回了空模型列表"}
+    except Exception as e:
+        return {"models": fallback, "source": "template",
+                "error": str(e)[:160]}
+
+
+# ═══════════════════════════════════════════════════════════════
 #  API key connectivity test
 # ═══════════════════════════════════════════════════════════════
 def test_key(base_url, api_key, model):
@@ -1387,6 +1417,26 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     ok, msg = test_key(_url, data.get("api_key", ""), data.get("model", ""))
                     self._json({"ok": ok, "message": msg})
+            elif self.path == "/api/models/live":
+                # Saved provider id → use stored key; otherwise use the
+                # base_url/api_key the user just typed (CSRF-protected,
+                # local-only panel; metadata IPs are refused).
+                base_url = data.get("base_url", "")
+                api_key = data.get("api_key", "")
+                if data.get("id"):
+                    store = _load_store()
+                    prov = next((p for p in store["providers"]
+                                 if p.get("id") == data["id"]), None)
+                    if prov:
+                        base_url = prov.get("base_url", "")
+                        api_key = prov.get("api_key", "")
+                import urllib.parse as _up
+                host = (_up.urlparse(base_url).hostname or "").lower()
+                if host.startswith("169.254.") or host == "metadata.google.internal":
+                    self._json({"ok": False, "error": "URL not allowed"}, 400)
+                else:
+                    self._json({"ok": True, **fetch_live_models(
+                        base_url, api_key, data.get("fallback") or [])})
             elif self.path == "/api/settings":
                 patch = {}
                 if "failover_enabled" in data:

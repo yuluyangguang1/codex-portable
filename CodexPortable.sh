@@ -1,6 +1,6 @@
 #!/bin/bash
 # ═══════════════════════════════════════════
-# Codex CLI Portable + CC Switch · Linux
+# Codex CLI Portable · Linux
 # ═══════════════════════════════════════════
 
 set -u
@@ -74,7 +74,6 @@ if [ ! -f "$BIN_DIR/codex" ]; then
 fi
 
 chmod +x "$BIN_DIR/codex" 2>/dev/null
-[ -f "$BIN_DIR/cc-switch" ] && chmod +x "$BIN_DIR/cc-switch" 2>/dev/null
 
 # Pre-flight self-check
 LIB_DIR="$SCRIPT_DIR/lib"
@@ -106,15 +105,12 @@ echo $$ > "$RUN_LOCK/pid"
 
 # 便携目录
 PORTABLE_DATA="$SCRIPT_DIR/data"
-PORTABLE_CCS="$PORTABLE_DATA/.cc-switch"
 PORTABLE_CODEX="$PORTABLE_DATA/.codex"
-SYS_CCS="$HOME/.cc-switch"
-SYS_CODEX="$HOME/.codex"
 LIB_DIR="$SCRIPT_DIR/lib"
 LOCK_FILE="$PORTABLE_DATA/.lock"
-LOCK_FILE2="$PORTABLE_CCS/.bind"
+LOCK_FILE2="$PORTABLE_DATA/.cc-switch/.bind"  # legacy second lock (read-only check)
 
-mkdir -p "$PORTABLE_CCS" "$PORTABLE_CODEX"
+mkdir -p "$PORTABLE_CODEX"
 
 # 设备绑定校验
 LOCK_PRESENT=0
@@ -141,46 +137,11 @@ if [ "$LOCK_PRESENT" = "1" ] && [ -f "$LIB_DIR/binding.sh" ]; then
     [ "$bind_warned" = "1" ] && echo "  [warn] 无法验证设备绑定（继续启动）"
 fi
 
-# 迁移 + 链接（单路径，绝不 rm -rf 用户数据）
-ensure_symlink() {
-    local link="$1" target="$2"
-    if [ -L "$link" ]; then
-        [ "$(readlink "$link")" = "$target" ] && return 0
-        rm "$link" 2>/dev/null
-    elif [ -d "$link" ]; then
-        if [ -n "$(ls -A "$link" 2>/dev/null)" ]; then
-            if [ -z "$(ls -A "$target" 2>/dev/null)" ]; then
-                echo "  [migrate] $link → $target"
-                local cp_err
-                cp_err=$(mktemp -t codex-cp.XXXXXX 2>/dev/null) || cp_err="/tmp/codex-cp.$$"
-                if cp -a "$link/." "$target/" 2>"$cp_err"; then
-                    rm -f "$cp_err"
-                else
-                    echo "  [ERROR] migration failed; system dir kept intact: $link"
-                    [ -s "$cp_err" ] && sed 's/^/    /' "$cp_err" >&2
-                    rm -f "$cp_err"
-                    return 1
-                fi
-            else
-                echo "  [warn] portable target not empty, backing up system dir: $link"
-                local backup="${link}.before-portable.$(date +%Y%m%d-%H%M%S)"
-                mv "$link" "$backup" 2>/dev/null && echo "  [info] system data backed up to: $backup"
-                ln -s "$target" "$link" 2>/dev/null
-                return 0
-            fi
-        fi
-        rm -rf "$link" 2>/dev/null
-    fi
-    ln -s "$target" "$link" 2>/dev/null
-}
-ensure_symlink "$SYS_CCS" "$PORTABLE_CCS"
-ensure_symlink "$SYS_CODEX" "$PORTABLE_CODEX"
+# 不碰宿主目录：不建链接、不迁移、不备份 ~/.codex（issue #1 根因已移除）
 
 # 退出清理
 cleanup() {
     # 配置中心已在前台运行并自行退出，无需 kill
-    [ -L "$SYS_CCS" ] && rm "$SYS_CCS" 2>/dev/null
-    [ -L "$SYS_CODEX" ] && rm "$SYS_CODEX" 2>/dev/null
     [ -d "$RUN_LOCK" ] && rm -rf "$RUN_LOCK"
 }
 trap cleanup EXIT INT TERM
@@ -245,7 +206,6 @@ fi
 # 创建绑定锁
 if [ -f "$LIB_DIR/binding.sh" ]; then
     [ ! -f "$LOCK_FILE" ] && bash "$LIB_DIR/binding.sh" create "$SCRIPT_DIR" "$LOCK_FILE" 2>/dev/null
-    [ ! -f "$LOCK_FILE2" ] && bash "$LIB_DIR/binding.sh" create "$SCRIPT_DIR" "$LOCK_FILE2" 2>/dev/null
 fi
 
 # 启动
@@ -273,7 +233,5 @@ fi
 "$BIN_DIR/codex" "$@"
 CODEX_EXIT=$?
 # 提前清理（不依赖 trap）
-[ -L "$SYS_CCS" ] && rm "$SYS_CCS" 2>/dev/null
-[ -L "$SYS_CODEX" ] && rm "$SYS_CODEX" 2>/dev/null
 [ -d "$RUN_LOCK" ] && rm -rf "$RUN_LOCK"
 exit $CODEX_EXIT
